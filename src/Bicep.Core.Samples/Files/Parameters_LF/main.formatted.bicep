@@ -1,10 +1,10 @@
-/* 
+/*
   This is a block comment.
 */
 
 // parameters without default value
 @sys.description('''
-this is my multi line 
+this is my multi line
 description for my myString
 ''')
 param myString string
@@ -35,7 +35,8 @@ param foo object = {
   info: {
     a: 'b'
   }
-  empty: {}
+  empty: {
+  }
   array: [
     'string item'
     12
@@ -72,6 +73,13 @@ param secretObject object
 ])
 param storageSku string
 
+@allowed([
+  1
+  2
+  3
+])
+param intEnum int
+
 // length constraint on a string
 @minLength(3)
 @maxLength(24)
@@ -100,7 +108,8 @@ param description2 string
   description: 'my description'
   a: 1
   b: true
-  c: []
+  c: [
+  ]
   d: {
     test: 'abc'
   }
@@ -163,7 +172,7 @@ param negativeValues int
     123
   ]
 })
-param decoratedBool bool = (true && false) != true
+param decoratedBool bool = /* comment1 */ /* comment2*/ /* comment3 */ /* comment4 */ (true && false) != true
 
 @secure()
 param decoratedObject object = {
@@ -173,7 +182,8 @@ param decoratedObject object = {
   info: {
     a: 'b'
   }
-  empty: {}
+  empty: {
+  }
   array: [
     'string item'
     12

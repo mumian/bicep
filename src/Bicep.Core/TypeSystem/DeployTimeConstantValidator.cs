@@ -8,36 +8,47 @@ using Bicep.Core.Diagnostics;
 using Bicep.Core.Extensions;
 using Bicep.Core.Semantics;
 using Bicep.Core.Syntax;
+using Bicep.Core.TypeSystem.Az;
 
 namespace Bicep.Core.TypeSystem
 {
     public static class DeployTimeConstantValidator
     {
-        public static void Validate(SemanticModel semanticModel, IDiagnosticWriter diagnosticWriter)
+        public static void Validate(SemanticModel semanticModel, ResourceTypeResolver resourceTypeResolver, IDiagnosticWriter diagnosticWriter)
         {
-            // Collect all sytnaxes that require DTCs (a.k.a. DTC containers).
+            // Collect all syntaxes that require DTCs (a.k.a. DTC containers).
             var containers = DeployTimeConstantContainerVisitor.CollectDeployTimeConstantContainers(semanticModel);
 
             foreach (var container in containers)
             {
-                // Only visit child nodes of the DTC container to avoid flagging the DTC container itself.
-                foreach (var childContainer in GetChildrenOfDeployTimeConstantContainer(semanticModel, container))
-                {
-                    // Validate property accesses, array accesses, resource accesses and function calls.
-                    new DeployTimeConstantDirectViolationVisitor(container, semanticModel, diagnosticWriter)
-                        .Visit(childContainer);
-
-                    // Validate variable dependencies.
-                    foreach (var variableDependency in VariableDependencyVisitor.GetVariableDependencies(semanticModel, childContainer))
-                    {
-                        new DeployTimeConstantIndirectViolationVisitor(container, variableDependency, semanticModel, diagnosticWriter)
-                            .Visit(variableDependency);
-                    }
-                }
+                Validate(container, semanticModel, resourceTypeResolver, diagnosticWriter);
             }
         }
 
-        private static IEnumerable<SyntaxBase> GetChildrenOfDeployTimeConstantContainer(SemanticModel semanticModel, SyntaxBase deployTimeConstantContainer) => deployTimeConstantContainer switch
+        public static void Validate(SyntaxBase deployTimeConstantContainer, SemanticModel semanticModel, ResourceTypeResolver resourceTypeResolver, IDiagnosticWriter diagnosticWriter)
+        {
+            // Only visit child nodes of the DTC container to avoid flagging the DTC container itself.
+            foreach (var childContainer in GetDeployTimeConstantChildContainers(semanticModel, deployTimeConstantContainer))
+            {
+                CheckDeployTimeConstantViolations(deployTimeConstantContainer, childContainer, semanticModel, diagnosticWriter, resourceTypeResolver);
+            }
+        }
+
+        private static void CheckDeployTimeConstantViolations(SyntaxBase container, SyntaxBase childContainer, SemanticModel semanticModel, IDiagnosticWriter diagnosticWriter, ResourceTypeResolver resourceTypeResolver)
+        {
+            // Validate property accesses, array accesses, resource accesses and function calls.
+            new DeployTimeConstantDirectViolationVisitor(container, semanticModel, diagnosticWriter, resourceTypeResolver)
+                .Visit(childContainer);
+
+            // Validate variable dependencies.
+            foreach (var variableDependency in VariableDependencyVisitor.GetVariableDependencies(semanticModel, childContainer))
+            {
+                new DeployTimeConstantIndirectViolationVisitor(container, variableDependency, semanticModel, diagnosticWriter, resourceTypeResolver)
+                    .Visit(variableDependency);
+            }
+        }
+
+        private static IEnumerable<SyntaxBase> GetDeployTimeConstantChildContainers(SemanticModel semanticModel, SyntaxBase deployTimeConstantContainer) => deployTimeConstantContainer switch
         {
             ObjectPropertySyntax objectPropertySyntax => objectPropertySyntax.Key.AsEnumerable().Concat(objectPropertySyntax.Value),
             IfConditionSyntax ifConditionSyntax => ifConditionSyntax.ConditionExpression.AsEnumerable(),
@@ -53,7 +64,7 @@ namespace Bicep.Core.TypeSystem
         };
 
 
-        private class VariableDependencyVisitor : SyntaxVisitor
+        private class VariableDependencyVisitor : AstVisitor
         {
             private readonly SemanticModel semanticModel;
 

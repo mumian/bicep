@@ -8,14 +8,8 @@ namespace Bicep.Core.Emit
     {
         public EmitterSettings(IFeatureProvider features)
         {
-            AssemblyFileVersion = features.AssemblyVersion;
-            EnableSymbolicNames = features.SymbolicNameCodegenEnabled || features.ImportsEnabled;
+            EnableSymbolicNames = features.SymbolicNameCodegenEnabled || features.ExtensibilityEnabled || features.UserDefinedTypesEnabled;
         }
-
-        /// <summary>
-        /// Assembly File Version to emit into the metadata
-        /// </summary>
-        public string AssemblyFileVersion { get; }
 
         /// <summary>
         /// Generate symbolic names in template output?

@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Linq;
-using Azure.Deployments.Core.Extensions;
 using Bicep.Core.Diagnostics;
 using Bicep.Core.Extensions;
 using Bicep.Core.Semantics.Namespaces;
@@ -15,7 +14,7 @@ using Bicep.Core.TypeSystem;
 
 namespace Bicep.Core.Semantics
 {
-    public sealed class NameBindingVisitor : SyntaxVisitor
+    public sealed class NameBindingVisitor : AstVisitor
     {
         private FunctionFlags allowedFlags;
 
@@ -92,7 +91,7 @@ namespace Bicep.Core.Semantics
         {
             base.VisitResourceAccessSyntax(syntax);
 
-            // we need to resolve which resource delaration the LHS is pointing to - and then 
+            // we need to resolve which resource delaration the LHS is pointing to - and then
             // validate that we can resolve the name.
             this.bindings.TryGetValue(syntax.BaseExpression, out var symbol);
 
@@ -180,6 +179,17 @@ namespace Bicep.Core.Semantics
             allowedFlags = FunctionFlags.Default;
         }
 
+        public override void VisitMetadataDeclarationSyntax(MetadataDeclarationSyntax syntax)
+        {
+            allowedFlags = FunctionFlags.MetadataDecorator;
+            this.VisitNodes(syntax.LeadingNodes);
+            this.Visit(syntax.Keyword);
+            this.Visit(syntax.Name);
+            this.Visit(syntax.Assignment);
+            this.Visit(syntax.Value);
+            allowedFlags = FunctionFlags.Default;
+        }
+
         public override void VisitVariableDeclarationSyntax(VariableDeclarationSyntax syntax)
         {
             allowedFlags = FunctionFlags.VariableDecorator;
@@ -198,7 +208,9 @@ namespace Bicep.Core.Semantics
             this.VisitNodes(syntax.LeadingNodes);
             this.Visit(syntax.Keyword);
             this.Visit(syntax.Name);
+            allowedFlags = FunctionFlags.TypeDecorator;
             this.Visit(syntax.Type);
+            allowedFlags = FunctionFlags.OutputDecorator;
             this.Visit(syntax.Assignment);
             allowedFlags = FunctionFlags.RequiresInlining;
             this.Visit(syntax.Value);
@@ -210,10 +222,9 @@ namespace Bicep.Core.Semantics
             allowedFlags = FunctionFlags.ImportDecorator;
             this.VisitNodes(syntax.LeadingNodes);
             this.Visit(syntax.Keyword);
-            this.Visit(syntax.AliasName);
-            this.Visit(syntax.FromKeyword);
-            this.Visit(syntax.ProviderName);
-            this.Visit(syntax.Config);
+            this.Visit(syntax.SpecificationString);
+            this.Visit(syntax.WithClause);
+            this.Visit(syntax.AsClause);
             allowedFlags = FunctionFlags.Default;
         }
 
@@ -223,20 +234,26 @@ namespace Bicep.Core.Semantics
             this.VisitNodes(syntax.LeadingNodes);
             this.Visit(syntax.Keyword);
             this.Visit(syntax.Name);
+            allowedFlags = FunctionFlags.TypeDecorator;
             this.Visit(syntax.Type);
             allowedFlags = FunctionFlags.ParamDefaultsOnly;
             this.Visit(syntax.Modifier);
             allowedFlags = FunctionFlags.Default;
         }
 
+        public override void VisitTypeDeclarationSyntax(TypeDeclarationSyntax syntax)
+        {
+            allowedFlags = FunctionFlags.TypeDecorator;
+            this.VisitNodes(syntax.LeadingNodes);
+            this.Visit(syntax.Keyword);
+            this.Visit(syntax.Name);
+            this.Visit(syntax.Value);
+            allowedFlags = FunctionFlags.Default;
+        }
+
         public override void VisitMissingDeclarationSyntax(MissingDeclarationSyntax syntax)
         {
-            allowedFlags = FunctionFlags.ParameterDecorator |
-                FunctionFlags.VariableDecorator |
-                FunctionFlags.ResourceDecorator |
-                FunctionFlags.ModuleDecorator |
-                FunctionFlags.OutputDecorator |
-                FunctionFlags.ImportDecorator;
+            allowedFlags = FunctionFlags.AnyDecorator;
             base.VisitMissingDeclarationSyntax(syntax);
             allowedFlags = FunctionFlags.Default;
         }
@@ -247,7 +264,7 @@ namespace Bicep.Core.Semantics
             this.Visit(syntax.Name);
             this.Visit(syntax.OpenParen);
             allowedFlags = allowedFlags.HasAnyDecoratorFlag() ? FunctionFlags.Default : allowedFlags;
-            this.VisitNodes(syntax.Arguments);
+            this.VisitNodes(syntax.Children);
             this.Visit(syntax.CloseParen);
             allowedFlags = currentFlags;
 
@@ -335,13 +352,6 @@ namespace Bicep.Core.Semantics
 
         private Symbol LookupGlobalSymbolByName(IdentifierSyntax identifierSyntax, bool isFunctionCall)
         {
-            // attempt to find name in the built in namespaces. imported namespaces will be present in the declarations list as they create declared symbols.
-            if (this.namespaceResolver.BuiltIns.TryGetValue(identifierSyntax.IdentifierName) is { } namespaceSymbol)
-            {
-                // namespace symbol found
-                return namespaceSymbol;
-            }
-
             // declarations must not have a namespace value, namespaces are used to fully qualify a function access.
             // There might be instances where a variable declaration for example uses the same name as one of the imported
             // functions, in this case to differentiate a variable declaration vs a function access we check the namespace value,
@@ -352,21 +362,46 @@ namespace Bicep.Core.Semantics
                 return globalSymbol;
             }
 
+            // attempt to find name in the built in namespaces. imported namespaces will be present in the declarations list as they create declared symbols.
+            if (this.namespaceResolver.BuiltIns.TryGetValue(identifierSyntax.IdentifierName) is { } namespaceSymbol)
+            {
+                // namespace symbol found
+                return namespaceSymbol;
+            }
+
+            if (!isFunctionCall)
+            {
+                var foundTypes = namespaceResolver.ResolveUnqualifiedTypeSymbol(identifierSyntax);
+                if (foundTypes.Count() > 1)
+                {
+                    return AmbiguousSymbol(identifierSyntax, foundTypes, x => x.DeclaringNamespace.Name);
+                }
+
+                // if no types were found, fall back to checking against imported functions to show a more relevant error message if a function name is used as an uninvoked symbol
+                var foundType = foundTypes.FirstOrDefault() ?? FindFunctionMatchesInAllNamespaces(identifierSyntax).FirstOrDefault();
+                return SymbolValidator.ResolveUnqualifiedSymbol(foundType, identifierSyntax, namespaceResolver, declarations.Keys);
+            }
+
             // attempt to find function in all imported namespaces
             var foundSymbols = namespaceResolver.ResolveUnqualifiedFunction(identifierSyntax, includeDecorators: allowedFlags.HasAnyDecoratorFlag());
             if (foundSymbols.Count() > 1)
             {
-                var ambiguousNamespaces = foundSymbols.OfType<FunctionSymbol>().Select(x => x.DeclaringObject.Name);
-
-                // ambiguous symbol
-                return new ErrorSymbol(DiagnosticBuilder.ForPosition(identifierSyntax).AmbiguousSymbolReference(identifierSyntax.IdentifierName, ambiguousNamespaces.ToImmutableSortedSet(StringComparer.Ordinal)));
+                return AmbiguousSymbol(identifierSyntax, foundSymbols.OfType<FunctionSymbol>(), x => x.DeclaringObject.Name);
             }
 
-            var foundSymbol = foundSymbols.FirstOrDefault();
-            return isFunctionCall ?
-                SymbolValidator.ResolveUnqualifiedFunction(allowedFlags, foundSymbol, identifierSyntax, namespaceResolver) :
-                SymbolValidator.ResolveUnqualifiedSymbol(foundSymbol, identifierSyntax, namespaceResolver, declarations.Keys);
+            return SymbolValidator.ResolveUnqualifiedFunction(allowedFlags, foundSymbols.FirstOrDefault(), identifierSyntax, namespaceResolver);
         }
+
+        private ErrorSymbol AmbiguousSymbol<S>(IdentifierSyntax signifier, IEnumerable<S> foundSymbols, Func<S, string> namespaceSelector)
+        {
+            var ambiguousNamespaces = foundSymbols.Select(namespaceSelector);
+
+            // ambiguous symbol
+            return new ErrorSymbol(DiagnosticBuilder.ForPosition(signifier).AmbiguousSymbolReference(signifier.IdentifierName, ambiguousNamespaces.ToImmutableSortedSet(StringComparer.Ordinal)));
+        }
+
+        private IEnumerable<Symbol> FindFunctionMatchesInAllNamespaces(IdentifierSyntax identifierSyntax)
+            => namespaceResolver.ResolveUnqualifiedFunction(identifierSyntax, includeDecorators: allowedFlags.HasAnyDecoratorFlag());
 
         private class ScopeCollectorVisitor : SymbolVisitor
         {
@@ -376,7 +411,7 @@ namespace Bicep.Core.Semantics
             protected override void VisitInternal(Symbol node)
             {
                 // We haven't typed checked yet, so don't visit anything that isn't a scope.
-                // 
+                //
                 // Now that resources can appear in a scope, this causes problems if we visit them and try
                 // to get type info.
                 if (node is ILanguageScope)

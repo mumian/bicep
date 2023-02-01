@@ -1,9 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-using Bicep.Core.Analyzers.Linter.Rules;
 using Bicep.Core.Diagnostics;
 using Bicep.Core.UnitTests.Assertions;
-using Bicep.Core.UnitTests.Diagnostics;
 using Bicep.Core.UnitTests.Utils;
 using FluentAssertions;
 using FluentAssertions.Execution;
@@ -55,7 +53,7 @@ output subnet1id string = subnet1.id
 
             using (new AssertionScope())
             {
-                diags.Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().Should().BeEmpty();
 
                 template.Should().HaveValueAtPath("$.resources[0].name", "myVnet");
                 template.Should().NotHaveValueAtPath("$.resources[0].dependsOn");
@@ -66,7 +64,7 @@ output subnet1id string = subnet1.id
                 template.Should().HaveValueAtPath("$.resources[2].name", "[format('{0}/{1}', 'myVnet', 'subnet2')]");
                 template.Should().HaveValueAtPath("$.resources[2].dependsOn", new JArray { "[resourceId('Microsoft.Network/virtualNetworks', 'myVnet')]" });
 
-                template.Should().HaveValueAtPath("$.outputs['subnet1prefix'].value", "[reference(resourceId('Microsoft.Network/virtualNetworks/subnets', 'myVnet', 'subnet1')).addressPrefix]");
+                template.Should().HaveValueAtPath("$.outputs['subnet1prefix'].value", "[reference(resourceId('Microsoft.Network/virtualNetworks/subnets', 'myVnet', 'subnet1'), '2020-06-01').addressPrefix]");
                 template.Should().HaveValueAtPath("$.outputs['subnet1name'].value", "subnet1");
                 template.Should().HaveValueAtPath("$.outputs['subnet1type'].value", "Microsoft.Network/virtualNetworks/subnets");
                 template.Should().HaveValueAtPath("$.outputs['subnet1id'].value", "[resourceId('Microsoft.Network/virtualNetworks/subnets', 'myVnet', 'subnet1')]");
@@ -102,7 +100,7 @@ output res2childtype string = res2child.type
 output res2childid string = res2child.id
 ");
 
-            result.Diagnostics.ExcludingMissingTypes().Should().BeEmpty();
+            result.Diagnostics.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
             result.Template.Should().HaveValueAtPath("$.resources[0].name", "res1");
             result.Template.Should().NotHaveValueAtPath("$.resources[0].dependsOn");
@@ -116,7 +114,7 @@ output res2childid string = res2child.id
             result.Template.Should().HaveValueAtPath("$.resources[3].name", "[format('{0}/{1}', 'res2', 'child2')]");
             result.Template.Should().HaveValueAtPath("$.resources[3].dependsOn", new JArray { "[extensionResourceId(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1'), 'Microsoft.Rp2/resource2', 'res2')]" });
 
-            result.Template.Should().HaveValueAtPath("$.outputs['res2childprop'].value", "[reference(extensionResourceId(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1'), 'Microsoft.Rp2/resource2/child2', 'res2', 'child2')).someProp]");
+            result.Template.Should().HaveValueAtPath("$.outputs['res2childprop'].value", "[reference(extensionResourceId(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1'), 'Microsoft.Rp2/resource2/child2', 'res2', 'child2'), '2020-06-01').someProp]");
             result.Template.Should().HaveValueAtPath("$.outputs['res2childname'].value", "child2");
             result.Template.Should().HaveValueAtPath("$.outputs['res2childtype'].value", "Microsoft.Rp2/resource2/child2");
             result.Template.Should().HaveValueAtPath("$.outputs['res2childid'].value", "[extensionResourceId(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1'), 'Microsoft.Rp2/resource2/child2', 'res2', 'child2')]");
@@ -143,7 +141,7 @@ output res1childid string = child1.id
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 // child1
                 template.Should().HaveValueAtPath("$.resources[0].name", "[format('{0}/{1}', 'res1', 'child1')]");
@@ -151,7 +149,7 @@ output res1childid string = child1.id
 
                 template.Should().NotHaveValueAtPath("$.resources[1]");
 
-                template.Should().HaveValueAtPath("$.outputs['res1childprop'].value", "[reference(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1')).someProp]");
+                template.Should().HaveValueAtPath("$.outputs['res1childprop'].value", "[reference(resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1'), '2020-06-01').someProp]");
                 template.Should().HaveValueAtPath("$.outputs['res1childname'].value", "child1");
                 template.Should().HaveValueAtPath("$.outputs['res1childtype'].value", "Microsoft.Rp1/resource1/child1");
                 template.Should().HaveValueAtPath("$.outputs['res1childid'].value", "[resourceId('Microsoft.Rp1/resource1/child1', 'res1', 'child1')]");
@@ -180,7 +178,7 @@ output res1childid string = child1.id
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 template.Should().NotHaveValueAtPath("$.resources[0]");
 
@@ -209,8 +207,8 @@ resource child1 'Microsoft.Rp1/resource1/child1@2020-06-01' = {
 }
 ");
 
-            result.Diagnostics.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
-                ("BCP165", DiagnosticLevel.Error, "Cannot deploy a resource with ancestor under a different scope. Resource \"res1\" has the \"scope\" property set."),
+            result.Diagnostics.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                ("BCP165", DiagnosticLevel.Error, "A resource's computed scope must match that of the Bicep file for it to be deployable. This resource's scope is computed from the \"scope\" property value assigned to ancestor resource \"res1\". You must use modules to deploy resources to a different scope."),
             });
         }
 
@@ -229,7 +227,7 @@ resource child1 'Microsoft.Rp1/resource1/child1@2020-06-01' = {
 }
 ");
 
-            result.Diagnostics.ExcludingMissingTypes().Should().BeEmpty();
+            result.Diagnostics.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
             result.Template.Should().HaveValueAtPath("$.resources[0].scope", "/");
             result.Template.Should().HaveValueAtPath("$.resources[0].name", "[format('{0}/{1}', 'res1', 'child1')]");
         }
@@ -256,8 +254,8 @@ resource res2child 'Microsoft.Rp2/resource2/child2@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
-                  ("BCP164", DiagnosticLevel.Error, "The \"scope\" property is unsupported for a resource with a parent resource. This resource has \"res2\" declared as its parent."),
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                  ("BCP164", DiagnosticLevel.Error, "A child resource's scope is computed based on the scope of its ancestor resource. This means that using the \"scope\" property on a child resource is unsupported."),
                 });
             }
         }
@@ -276,7 +274,7 @@ resource vmExt 'Microsoft.Compute/virtualMachines/extensions@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP079", DiagnosticLevel.Error, "This expression is referencing its own declaration, which is not allowed.")
                 });
             }
@@ -300,7 +298,7 @@ resource vmExt 'Microsoft.Compute/virtualMachines/extensions@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP080", DiagnosticLevel.Error, "The expression is involved in a cycle (\"vmExt\" -> \"vm\")."),
                   ("BCP080", DiagnosticLevel.Error, "The expression is involved in a cycle (\"vm\" -> \"vmExt\").")
                 });
@@ -324,7 +322,7 @@ resource res2 'Microsoft.Rp2/resource2/child2@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP036", DiagnosticLevel.Error, "The property \"parent\" expected a value of type \"Microsoft.Rp2/resource2\" but the provided value is of type \"Microsoft.Rp1/resource1@2020-06-01\"."),
                 });
             }
@@ -347,7 +345,7 @@ resource res2 'Microsoft.Rp1/resource1/child2@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP047", DiagnosticLevel.Error, "String interpolation is unsupported for specifying the resource type."),
                   ("BCP062", DiagnosticLevel.Error, "The referenced declaration with name \"res1\" is not valid."),
                 });
@@ -376,7 +374,7 @@ resource res3 'Microsoft.Rp1/resource1/child2@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP170", DiagnosticLevel.Error, "Expected resource name to not contain any \"/\" characters. Child resources with a parent resource reference (via the parent property or via nesting) must not contain a fully-qualified name."),
                   ("BCP170", DiagnosticLevel.Error, "Expected resource name to not contain any \"/\" characters. Child resources with a parent resource reference (via the parent property or via nesting) must not contain a fully-qualified name."),
                 });
@@ -395,7 +393,7 @@ resource res1 'Microsoft.Rp1/resource1@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP169", DiagnosticLevel.Error, "Expected resource name to contain 0 \"/\" character(s). The number of name segments must match the number of segments in the resource type."),
                 });
             }
@@ -409,7 +407,7 @@ resource res1 'Microsoft.Rp1/resource1/child2@2020-06-01' = {
             using (new AssertionScope())
             {
                 template.Should().NotHaveValue();
-                diags.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                   ("BCP169", DiagnosticLevel.Error, "Expected resource name to contain 1 \"/\" character(s). The number of name segments must match the number of segments in the resource type."),
                 });
             }
@@ -430,7 +428,7 @@ resource res1 'Microsoft.Rp1/resource1@2020-06-01' = {
 
             // There are definitely too many '/' characters in the name - we should return an error.
             result.Should().NotGenerateATemplate();
-            result.Diagnostics.ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
+            result.Diagnostics.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().HaveDiagnostics(new[] {
                 ("BCP169", DiagnosticLevel.Error, "Expected resource name to contain 0 \"/\" character(s). The number of name segments must match the number of segments in the resource type."),
             });
 
@@ -444,7 +442,7 @@ resource res1 'Microsoft.Rp1/resource1/child1@2020-06-01' = {
 "));
 
             // The name requires a single '/' character to be valid, but we cannot be sure that 'p1' doesn't contain it - we should not return an error.
-            result.Diagnostics.ExcludingMissingTypes().Should().BeEmpty();
+            result.Diagnostics.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
         }
 
         [TestMethod]
@@ -472,7 +470,7 @@ output child0Name string = child[0].name
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 template.Should().NotHaveValueAtPath("$.resources[0].copy");
                 template.Should().HaveValueAtPath("$.resources[0].name", "parent");
@@ -488,7 +486,7 @@ output child0Name string = child[0].name
                     "[resourceId('My.RP/parentType', 'parent')]",
                 });
 
-                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', 'parent', format('child{0}', 0)))]");
+                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', 'parent', format('child{0}', 0)), '2020-01-01')]");
                 template.Should().HaveValueAtPath("$.outputs['child0Name'].value", "[format('child{0}', 0)]");
             }
         }
@@ -520,7 +518,7 @@ output child0Name string = child[0].name
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 template.Should().HaveValueAtPath("$.resources[0].copy", new JObject
                 {
@@ -540,8 +538,8 @@ output child0Name string = child[0].name
                     "[resourceId('My.RP/parentType', format('parent{0}', variables('items')[copyIndex()]))]",
                 });
 
-                template.Should().HaveValueAtPath("$.outputs['parent0Props'].value", "[reference(resourceId('My.RP/parentType', format('parent{0}', variables('items')[0])))]");
-                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[0]), format('child{0}', 0)))]");
+                template.Should().HaveValueAtPath("$.outputs['parent0Props'].value", "[reference(resourceId('My.RP/parentType', format('parent{0}', variables('items')[0])), '2020-01-01')]");
+                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[0]), format('child{0}', 0)), '2020-01-01')]");
                 template.Should().HaveValueAtPath("$.outputs['parent0Name'].value", "[format('parent{0}', variables('items')[0])]");
                 template.Should().HaveValueAtPath("$.outputs['child0Name'].value", "[format('child{0}', 0)]");
             }
@@ -572,7 +570,7 @@ output childName string = child.name
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 template.Should().HaveValueAtPath("$.resources[0].copy", new JObject
                 {
@@ -588,7 +586,7 @@ output childName string = child.name
                     "[resourceId('My.RP/parentType', format('parent{0}', variables('items')[0]))]",
                 });
 
-                template.Should().HaveValueAtPath("$.outputs['childProps'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[0]), 'child'))]");
+                template.Should().HaveValueAtPath("$.outputs['childProps'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[0]), 'child'), '2020-01-01')]");
                 template.Should().HaveValueAtPath("$.outputs['childName'].value", "child");
             }
         }
@@ -620,7 +618,7 @@ output child0Name string = child[0].name
 
             using (new AssertionScope())
             {
-                diags.ExcludingMissingTypes().Should().BeEmpty();
+                diags.ExcludingLinterDiagnostics().ExcludingMissingTypes().Should().BeEmpty();
 
                 template.Should().HaveValueAtPath("$.resources[0].copy", new JObject
                 {
@@ -640,8 +638,8 @@ output child0Name string = child[0].name
                     "[resourceId('My.RP/parentType', format('parent{0}', variables('items')[mod(add(copyIndex(), 1), length(variables('items')))]))]",
                 });
 
-                template.Should().HaveValueAtPath("$.outputs['parent0Props'].value", "[reference(resourceId('My.RP/parentType', format('parent{0}', variables('items')[0])))]");
-                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[mod(add(copyIndex(), 1), length(variables('items')))]), format('child{0}', variables('items')[0])))]");
+                template.Should().HaveValueAtPath("$.outputs['parent0Props'].value", "[reference(resourceId('My.RP/parentType', format('parent{0}', variables('items')[0])), '2020-01-01')]");
+                template.Should().HaveValueAtPath("$.outputs['child0Props'].value", "[reference(resourceId('My.RP/parentType/childType', format('parent{0}', variables('items')[mod(add(0, 1), length(variables('items')))]), format('child{0}', variables('items')[0])), '2020-01-01')]");
                 template.Should().HaveValueAtPath("$.outputs['parent0Name'].value", "[format('parent{0}', variables('items')[0])]");
                 template.Should().HaveValueAtPath("$.outputs['child0Name'].value", "[format('child{0}', variables('items')[0])]");
             }

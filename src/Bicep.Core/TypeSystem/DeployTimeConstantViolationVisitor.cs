@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using Bicep.Core.Diagnostics;
+using Bicep.Core.Extensions;
 using Bicep.Core.Parsing;
 using Bicep.Core.Semantics;
 using Bicep.Core.Syntax;
@@ -11,16 +13,18 @@ using Bicep.Core.TypeSystem.Az;
 
 namespace Bicep.Core.TypeSystem
 {
-    public abstract class DeployTimeConstantViolationVisitor : SyntaxVisitor
+    public abstract class DeployTimeConstantViolationVisitor : AstVisitor
     {
         public DeployTimeConstantViolationVisitor(
             SyntaxBase deployTimeConstantContainer,
             SemanticModel semanticModel,
-            IDiagnosticWriter diagnosticWriter)
+            IDiagnosticWriter diagnosticWriter,
+            ResourceTypeResolver resourceTypeResolver)
         {
             this.DeployTimeConstantContainer = deployTimeConstantContainer;
             this.SemanticModel = semanticModel;
             this.DiagnosticWriter = diagnosticWriter;
+            this.ResourceTypeResolver = resourceTypeResolver;
         }
 
         protected SyntaxBase DeployTimeConstantContainer { get; }
@@ -28,6 +32,8 @@ namespace Bicep.Core.TypeSystem
         protected SemanticModel SemanticModel { get; }
 
         protected IDiagnosticWriter DiagnosticWriter { get; }
+
+        protected ResourceTypeResolver ResourceTypeResolver { get; }
 
         protected void FlagDeployTimeConstantViolation(SyntaxBase errorSyntax, DeclaredSymbol? accessedSymbol = null, ObjectType? accessedObjectType = null, IEnumerable<string>? variableDependencyChain = null)
         {
@@ -65,21 +71,6 @@ namespace Bicep.Core.TypeSystem
             TextSpan.AreOverlapping(errorSyntax, forSyntax.Body)
                 ? variableDeclarationSyntax.Name.IdentifierName
                 : null;
-
-        protected (DeclaredSymbol?, ObjectType?) TryExtractResourceOrModuleSymbolAndBodyType(SyntaxBase syntax, bool isCollection)
-        {
-            if (syntax is ArrayAccessSyntax { BaseExpression: var baseSyntax })
-            {
-                return TryExtractResourceOrModuleSymbolAndBodyType(baseSyntax, true);
-            }
-
-            return this.SemanticModel.GetSymbolInfo(syntax) switch
-            {
-                ResourceSymbol resourceSymbol when resourceSymbol.IsCollection == isCollection => (resourceSymbol, resourceSymbol.TryGetBodyObjectType()),
-                ModuleSymbol moduleSymbol when moduleSymbol.IsCollection == isCollection => (moduleSymbol, moduleSymbol.TryGetBodyObjectType()),
-                _ => (null, null),
-            };
-        }
 
         private static IEnumerable<string>? GetAccessiblePropertyNames(DeclaredSymbol? accessedSymbol, ObjectType? accessedObjectType)
         {

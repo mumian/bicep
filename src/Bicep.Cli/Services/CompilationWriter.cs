@@ -4,6 +4,7 @@
 using Bicep.Core.Emit;
 using Bicep.Core.Exceptions;
 using Bicep.Core.Semantics;
+using Bicep.Core.Workspaces;
 using Newtonsoft.Json;
 using System;
 using System.IO;
@@ -12,11 +13,11 @@ namespace Bicep.Cli.Services
 {
     public class CompilationWriter
     {
-        private readonly InvocationContext invocationContext;
+        private readonly IOContext io;
 
-        public CompilationWriter(InvocationContext invocationContext)
+        public CompilationWriter(IOContext io)
         {
-            this.invocationContext = invocationContext;
+            this.io = io;
         }
 
         public EmitResult ToFile(Compilation compilation, string outputPath)
@@ -24,25 +25,41 @@ namespace Bicep.Cli.Services
             var fileStream = CreateFileStream(outputPath);
             using (fileStream)
             {
-                return new TemplateEmitter(compilation.GetEntrypointSemanticModel(), invocationContext.EmitterSettings).Emit(fileStream);
+                return ToStream(compilation, fileStream);           
             }
         }
 
         public EmitResult ToStream(Compilation compilation, Stream stream)
         {
-            return new TemplateEmitter(compilation.GetEntrypointSemanticModel(), invocationContext.EmitterSettings).Emit(stream);
+            var fileKind = compilation.SourceFileGrouping.EntryPoint.FileKind;
+            switch (fileKind)
+            {
+                case BicepSourceFileKind.BicepFile:
+                    return new TemplateEmitter(compilation.GetEntrypointSemanticModel()).Emit(stream);
+
+                case BicepSourceFileKind.ParamsFile:
+                    return new ParametersEmitter(compilation.GetEntrypointSemanticModel()).Emit(stream);
+
+                default:
+                    throw new NotImplementedException($"Unexpected file kind '{fileKind}'");
+            }            
         }
 
         public EmitResult ToStdout(Compilation compilation)
         {
-            using var writer = new JsonTextWriter(invocationContext.OutputWriter)
+            var fileKind = compilation.SourceFileGrouping.EntryPoint.FileKind;
+            var semanticModel = compilation.GetEntrypointSemanticModel();
+            switch (fileKind)
             {
-                Formatting = Formatting.Indented
-            };
+                case BicepSourceFileKind.BicepFile:
+                    return new TemplateEmitter(semanticModel).Emit(io.Output);
 
-            var emitter = new TemplateEmitter(compilation.GetEntrypointSemanticModel(), invocationContext.EmitterSettings);
+                case BicepSourceFileKind.ParamsFile:
+                    return new ParametersEmitter(semanticModel).Emit(io.Output);
 
-            return emitter.Emit(writer);
+                default:
+                    throw new NotImplementedException($"Unexpected file kind '{fileKind}'");
+            }            
         }
 
         private static FileStream CreateFileStream(string path)

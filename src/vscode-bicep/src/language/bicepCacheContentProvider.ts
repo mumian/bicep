@@ -5,13 +5,12 @@ import {
   LanguageClient,
   TextDocumentIdentifier,
 } from "vscode-languageclient/node";
-import { Disposable } from "../utils";
+import { Disposable } from "../utils/disposable";
 import { bicepCacheRequestType } from "./protocol";
 
 export class BicepCacheContentProvider
   extends Disposable
-  implements vscode.TextDocumentContentProvider
-{
+  implements vscode.TextDocumentContentProvider {
   constructor(private readonly languageClient: LanguageClient) {
     super();
     this.register(
@@ -44,9 +43,8 @@ export class BicepCacheContentProvider
   }
 
   private getBicepCacheRequest(uri: vscode.Uri) {
-    // The URIs have the format of bicep-cache:///<uri-encoded bicep file path>#<uri-encoded bicep module reference>.
-    // The path of a URI will also have a leading slash that needs to be removed.
-    const path = decodeURIComponent(uri.path.substring(1));
+    // The URIs have the format of bicep-cache:<uri-encoded bicep file path>#<uri-encoded bicep module reference>.
+    const path = decodeURIComponent(uri.path);
     const target = decodeURIComponent(uri.fragment);
 
     return { textDocument: TextDocumentIdentifier.create(path), target };

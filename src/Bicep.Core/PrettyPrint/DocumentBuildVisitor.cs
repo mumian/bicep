@@ -12,7 +12,7 @@ using Bicep.Core.Syntax;
 
 namespace Bicep.Core.PrettyPrint
 {
-    public class DocumentBuildVisitor : SyntaxVisitor
+    public class DocumentBuildVisitor : CstVisitor
     {
         private static readonly ILinkedDocument Nil = new NilDocument();
 
@@ -34,10 +34,6 @@ namespace Bicep.Core.PrettyPrint
             .ToImmutableDictionary(value => value, value => new TextDocument(value));
 
         private readonly Stack<ILinkedDocument> documentStack = new Stack<ILinkedDocument>();
-
-        private bool visitingBlockOpenSyntax;
-
-        private bool visitingBlockCloseSyntax;
 
         private bool visitingSkippedTriviaSyntax;
 
@@ -77,6 +73,28 @@ namespace Bicep.Core.PrettyPrint
                 this.VisitNodes(syntax.LeadingNodes);
                 this.Visit(syntax.Keyword);
                 this.documentStack.Push(Nil);
+                this.Visit(syntax.Assignment);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitImportDeclarationSyntax(ImportDeclarationSyntax syntax) =>
+            this.BuildStatement(syntax, () =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Keyword);
+                this.documentStack.Push(Nil);
+                this.Visit(syntax.SpecificationString);
+                this.Visit(syntax.WithClause);
+                this.Visit(syntax.AsClause);
+            });
+
+        public override void VisitMetadataDeclarationSyntax(MetadataDeclarationSyntax syntax) =>
+            this.BuildStatement(syntax, () =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Keyword);
+                this.documentStack.Push(Nil);
+                this.Visit(syntax.Name);
                 this.Visit(syntax.Assignment);
                 this.Visit(syntax.Value);
             });
@@ -140,6 +158,26 @@ namespace Bicep.Core.PrettyPrint
                 this.Visit(syntax.Value);
             });
 
+        public override void VisitParameterAssignmentSyntax(ParameterAssignmentSyntax syntax) =>
+            this.BuildStatement(syntax, () =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Keyword);
+                this.documentStack.Push(Nil);
+                this.Visit(syntax.Name);
+                this.Visit(syntax.Assignment);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitUsingDeclarationSyntax(UsingDeclarationSyntax syntax) =>
+            this.BuildStatement(syntax, () =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Keyword);
+                this.documentStack.Push(Nil);
+                this.Visit(syntax.Path);
+            });
+
         public override void VisitTernaryOperationSyntax(TernaryOperationSyntax syntax) =>
             this.BuildWithSpread(() => base.VisitTernaryOperationSyntax(syntax));
 
@@ -181,46 +219,114 @@ namespace Bicep.Core.PrettyPrint
                 return Concat(openBracket, Spread(forKeyword, variableBlock, inKeyword, arrayExpression), Spread(colon, loopBody), closeBracket);
             });
 
-        public override void VisitForVariableBlockSyntax(ForVariableBlockSyntax syntax) =>
-            this.Build(() => base.VisitForVariableBlockSyntax(syntax), children =>
+        public override void VisitVariableBlockSyntax(VariableBlockSyntax syntax) =>
+            this.BuildWithConcat(() => {
+                this.Visit(syntax.OpenParen);
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: false);
+                this.Visit(syntax.CloseParen);
+            });
+
+        public override void VisitLambdaSyntax(LambdaSyntax syntax) =>
+            this.Build(() => base.VisitLambdaSyntax(syntax), children =>
              {
-                 Debug.Assert(children.Length == 5);
+                 Debug.Assert(children.Length == 3);
 
-                 ILinkedDocument openParen = children[0];
-                 ILinkedDocument itemVariable = children[1];
-                 ILinkedDocument comma = children[2];
-                 ILinkedDocument indexVariable = children[3];
-                 ILinkedDocument closeParen = children[4];
+                 ILinkedDocument token = children[0];
+                 ILinkedDocument arrow = children[1];
+                 ILinkedDocument body = children[2];
 
-                 return Spread(Concat(openParen, itemVariable, comma), Concat(indexVariable, closeParen));
+                 return Spread(token, arrow, body);
              });
 
-        public override void VisitFunctionCallSyntax(FunctionCallSyntax syntax) =>
-            this.Build(() => base.VisitFunctionCallSyntax(syntax), children =>
+        private void VisitCommaAndNewLineSeparated(ImmutableArray<SyntaxBase> nodes, bool leadingAndTrailingSpace)
+        {
+            SyntaxBase? leadingNewLine = null;
+            if (nodes.Length > 0 && nodes[0] is Token { Type: TokenType.NewLine })
             {
-                Debug.Assert(children.Length >= 3);
+                leadingNewLine = nodes[0];
+                nodes = nodes.RemoveAt(0);
+            }
 
-                ILinkedDocument name = children[0];
-                ILinkedDocument openParen = children[1];
-                ILinkedDocument arguments = Spread(children.Skip(2).SkipLast(1));
-                ILinkedDocument closeParen = children[^1];
+            SyntaxBase? trailingNewLine = null;
+            if (nodes.Length > 0 && nodes[^1] is Token { Type: TokenType.NewLine })
+            {
+                trailingNewLine = nodes[^1];
+                nodes = nodes.RemoveAt(nodes.Length - 1);
+            }
 
-                return Concat(name, openParen, arguments, closeParen);
+            this.Build(() => {
+                this.Visit(leadingNewLine);
+                if (leadingAndTrailingSpace && nodes.Any() && leadingNewLine is null)
+                {
+                    this.PushDocument(Space);
+                }
+
+                for (var i = 0; i < nodes.Length; i++)
+                {
+                    var visitingBrokenStatement = this.visitingBrokenStatement;
+
+                    if (nodes[i].GetParseDiagnostics().Any())
+                    {
+                        this.visitingBrokenStatement = true;
+                    }
+
+                    this.Visit(nodes[i]);
+
+                    if (!this.visitingBrokenStatement)
+                    {
+                        if (i < nodes.Length - 1 &&
+                            nodes[i] is Token { Type: TokenType.Comma } &&
+                            nodes[i + 1] is not Token { Type: TokenType.NewLine })
+                        {
+                            this.PushDocument(Space);
+                        }
+                    }
+
+                    this.visitingBrokenStatement = visitingBrokenStatement;
+                }
+
+                if (leadingAndTrailingSpace && nodes.Any() && trailingNewLine is null)
+                {
+                    this.PushDocument(Space);
+                }
+                this.Visit(trailingNewLine);
+            }, children => {
+                // This logic ensures that syntax with only a single child is not doubly-nested,
+                // and that the final newline does not cause the next piece of text to be indented
+                // e.g. 'bar' in the following is only indented once, and '})' is not indented:
+                //   foo({
+                //     bar: 123
+                //   })
+                var hasTrailingNewline = trailingNewLine is not null;
+                var nestedChildren = Concat(hasTrailingNewline ? children[..^1] : children);
+                var newLine = hasTrailingNewline ? children[^1] : Nil;
+
+                // Do not call Nest() if we are inside a broken statement, otherwise it will keep on indenting further when the user formats document.
+                if (!this.visitingBrokenStatement && children.Length > 1)
+                {
+                    nestedChildren = nestedChildren.Nest();
+                }
+
+                return Concat(nestedChildren, newLine);
+            });
+        }
+
+        public override void VisitFunctionCallSyntax(FunctionCallSyntax syntax) =>
+            this.BuildWithConcat(() => {
+                this.Visit(syntax.Name);
+                this.Visit(syntax.OpenParen);
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: false);
+                this.Visit(syntax.CloseParen);
             });
 
         public override void VisitInstanceFunctionCallSyntax(InstanceFunctionCallSyntax syntax) =>
-            this.Build(() => base.VisitInstanceFunctionCallSyntax(syntax), children =>
-            {
-                Debug.Assert(children.Length >= 5);
-
-                ILinkedDocument baseExpression = children[0];
-                ILinkedDocument dot = children[1];
-                ILinkedDocument name = children[2];
-                ILinkedDocument openParen = children[3];
-                ILinkedDocument arguments = Spread(children.Skip(4).SkipLast(1));
-                ILinkedDocument closeParen = children[^1];
-
-                return Concat(baseExpression, dot, name, openParen, arguments, closeParen);
+            this.BuildWithConcat(() => {
+                this.Visit(syntax.BaseExpression);
+                this.Visit(syntax.Dot);
+                this.Visit(syntax.Name);
+                this.Visit(syntax.OpenParen);
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: false);
+                this.Visit(syntax.CloseParen);
             });
 
         public override void VisitFunctionArgumentSyntax(FunctionArgumentSyntax syntax) =>
@@ -313,17 +419,11 @@ namespace Bicep.Core.PrettyPrint
         }
 
         public override void VisitObjectSyntax(ObjectSyntax syntax) =>
-            this.BuildBlock(() =>
+            this.BuildWithConcat(() =>
             {
-                this.visitingBlockOpenSyntax = true;
                 this.Visit(syntax.OpenBrace);
-                this.visitingBlockOpenSyntax = false;
-
-                this.VisitNodes(syntax.Children);
-
-                this.visitingBlockCloseSyntax = true;
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: true);
                 this.Visit(syntax.CloseBrace);
-                this.visitingBlockCloseSyntax = false;
             });
 
         public override void VisitObjectPropertySyntax(ObjectPropertySyntax syntax) =>
@@ -339,17 +439,115 @@ namespace Bicep.Core.PrettyPrint
             });
 
         public override void VisitArraySyntax(ArraySyntax syntax) =>
-            this.BuildBlock(() =>
+            this.BuildWithConcat(() =>
             {
-                this.visitingBlockOpenSyntax = true;
                 this.Visit(syntax.OpenBracket);
-                this.visitingBlockOpenSyntax = false;
-
-                this.VisitNodes(syntax.Children);
-
-                this.visitingBlockCloseSyntax = true;
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: true);
                 this.Visit(syntax.CloseBracket);
-                this.visitingBlockCloseSyntax = false;
+            });
+
+        public override void VisitTypeDeclarationSyntax(TypeDeclarationSyntax syntax) =>
+            this.BuildStatement(syntax, () =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Keyword);
+                this.documentStack.Push(Nil);
+                this.Visit(syntax.Name);
+                this.Visit(syntax.Assignment);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitArrayTypeSyntax(ArrayTypeSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.Visit(syntax.Item);
+                this.Visit(syntax.OpenBracket);
+                this.Visit(syntax.CloseBracket);
+            });
+
+        public override void VisitObjectTypeSyntax(ObjectTypeSyntax syntax) =>
+            this.BuildWithConcat(() => {
+                this.Visit(syntax.OpenBrace);
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: true);
+                this.Visit(syntax.CloseBrace);
+            });
+
+        public override void VisitObjectTypePropertySyntax(ObjectTypePropertySyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Key);
+                this.Visit(syntax.OptionalityMarker);
+                this.Visit(syntax.Colon);
+                this.documentStack.Push(Space);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitObjectTypeAdditionalPropertiesSyntax(ObjectTypeAdditionalPropertiesSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Asterisk);
+                this.Visit(syntax.Colon);
+                this.documentStack.Push(Space);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitTupleTypeSyntax(TupleTypeSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.Visit(syntax.OpenBracket);
+                this.VisitCommaAndNewLineSeparated(syntax.Children, leadingAndTrailingSpace: true);
+                this.Visit(syntax.CloseBracket);
+            });
+
+        public override void VisitTupleTypeItemSyntax(TupleTypeItemSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.VisitNodes(syntax.LeadingNodes);
+                this.Visit(syntax.Value);
+            });
+
+        public override void VisitUnionTypeSyntax(UnionTypeSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                int stackTare = documentStack.Count;
+                var firstLineWritten = false;
+
+                void AggregateCurrentLine()
+                {
+                    LinkedList<ILinkedDocument> currentLineDocs = new();
+                    while (documentStack.Count > stackTare)
+                    {
+                        currentLineDocs.AddFirst(documentStack.Pop());
+                    }
+
+                    var line = Spread(currentLineDocs);
+                    this.PushDocument(firstLineWritten ? new NestDocument(1, ImmutableArray.Create(line)) : line);
+                    firstLineWritten = true;
+                    stackTare++;
+                }
+
+                for (int i = 0; i < syntax.Children.Length; i++)
+                {
+                    if (syntax.Children[i] is Token { Type: TokenType.NewLine })
+                    {
+                        AggregateCurrentLine();
+                    }
+                    else
+                    {
+                        this.Visit(syntax.Children[i]);
+                    }
+                }
+
+                AggregateCurrentLine();
+            });
+
+        public override void VisitNonNullAssertionSyntax(NonNullAssertionSyntax syntax) =>
+            this.BuildWithConcat(() =>
+            {
+                this.Visit(syntax.BaseExpression);
+                this.Visit(syntax.AssertionOperator);
             });
 
         private static ILinkedDocument Text(string text) =>
@@ -370,19 +568,6 @@ namespace Bicep.Core.PrettyPrint
         private void BuildWithConcat(Action visitAciton) => this.Build(visitAciton, Concat);
 
         private void BuildWithSpread(Action visitAciton) => this.Build(visitAciton, Spread);
-
-        private void BuildBlock(Action visitAction) =>
-            this.Build(visitAction, children =>
-            {
-                Debug.Assert(children.Length >= 2);
-
-                ILinkedDocument openSymbol = children[0];
-                ILinkedDocument body = Concat(children.Skip(1).SkipLast(2)).Nest();
-                ILinkedDocument lastLine = children.Length > 2 ? children[^2] : Nil;
-                ILinkedDocument closeSymbol = children[^1];
-
-                return Concat(openSymbol, body, lastLine, closeSymbol);
-            });
 
         private void BuildStatement(SyntaxBase syntax, Action visitAction)
         {
@@ -498,19 +683,7 @@ namespace Bicep.Core.PrettyPrint
             }
             else
             {
-                if (this.visitingBlockCloseSyntax)
-                {
-                    // Insert a SingleLine before "}" and "]", which will remove extra newlines before it (by calling PushDocument).
-                    this.PushDocument(SingleLine);
-                }
-
                 this.documentStack.Push(document);
-
-                if (this.visitingBlockOpenSyntax)
-                {
-                    // Add a SingleLine after "{" and "[", which will prevent more newlines from being added after it.
-                    this.documentStack.Push(SingleLine);
-                }
             }
         }
     }

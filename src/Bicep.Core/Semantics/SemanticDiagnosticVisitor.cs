@@ -1,6 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-using System.Collections.Generic;
 using Bicep.Core.Diagnostics;
 using Bicep.Core.TypeSystem;
 
@@ -21,9 +20,21 @@ namespace Bicep.Core.Semantics
             this.CollectDiagnostics(symbol);
         }
 
+        public override void VisitMetadataSymbol(MetadataSymbol symbol)
+        {
+            base.VisitMetadataSymbol(symbol);
+            this.CollectDiagnostics(symbol);
+        }
+
         public override void VisitParameterSymbol(ParameterSymbol symbol)
         {
             base.VisitParameterSymbol(symbol);
+            this.CollectDiagnostics(symbol);
+        }
+
+        public override void VisitTypeAliasSymbol(TypeAliasSymbol symbol)
+        {
+            base.VisitTypeAliasSymbol(symbol);
             this.CollectDiagnostics(symbol);
         }
 

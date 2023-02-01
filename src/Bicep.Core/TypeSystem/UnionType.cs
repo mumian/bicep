@@ -1,10 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
-using Bicep.Core.Extensions;
 
 namespace Bicep.Core.TypeSystem
 {
@@ -20,7 +17,7 @@ namespace Bicep.Core.TypeSystem
 
         public ImmutableArray<ITypeReference> Members { get; }
 
-        public override string FormatNameForCompoundTypes() => this.WrapTypeName();
+        public override string FormatNameForCompoundTypes() => TypeKind == TypeKind.Never ? Name : WrapTypeName();
     }
 }
 

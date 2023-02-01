@@ -7,7 +7,9 @@ import { LanguageClient } from "vscode-languageclient/node";
 
 import { createDeploymentGraphMessage, Message } from "./messages";
 import { deploymentGraphRequestType } from "../language";
-import { Disposable, debounce, getLogger } from "../utils";
+import { Disposable } from "../utils/disposable";
+import { debounce } from "../utils/time";
+import { getLogger } from "../utils/logger";
 
 export class BicepVisualizerView extends Disposable {
   public static viewType = "bicep.visualizer";
@@ -32,6 +34,7 @@ export class BicepVisualizerView extends Disposable {
 
     this.register(
       this.webviewPanel.webview.onDidReceiveMessage(
+        // eslint-disable-next-line jest/unbound-method
         this.handleDidReceiveMessage,
         this
       )
@@ -42,6 +45,7 @@ export class BicepVisualizerView extends Disposable {
     }
 
     this.registerMultiple(
+      // eslint-disable-next-line jest/unbound-method
       this.webviewPanel.onDidDispose(this.dispose, this),
       this.webviewPanel.onDidChangeViewState((e) =>
         this.onDidChangeViewStateEmitter.fire(e)
@@ -144,9 +148,15 @@ export class BicepVisualizerView extends Disposable {
       return;
     }
 
-    this.webviewPanel.webview.postMessage(
-      createDeploymentGraphMessage(this.documentUri.fsPath, deploymentGraph)
-    );
+    try {
+      await this.webviewPanel.webview.postMessage(
+        createDeploymentGraphMessage(this.documentUri.fsPath, deploymentGraph)
+      );
+    } catch (error) {
+      // Race condition: the webview was closed before receiving the message,
+      // which causes "Unknown webview handle" error.
+      getLogger().debug((error as Error).message ?? error);
+    }
   }
 
   private handleDidReceiveMessage(message: Message): void {

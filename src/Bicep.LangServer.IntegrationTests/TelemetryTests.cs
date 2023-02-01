@@ -7,10 +7,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Bicep.Core;
 using Bicep.Core.FileSystem;
 using Bicep.Core.Semantics;
 using Bicep.Core.UnitTests;
 using Bicep.Core.UnitTests.Assertions;
+using Bicep.Core.UnitTests.FileSystem;
 using Bicep.Core.UnitTests.Utils;
 using Bicep.LangServer.IntegrationTests.Helpers;
 using Bicep.LanguageServer;
@@ -31,6 +33,8 @@ namespace Bicep.LangServer.IntegrationTests
     [SuppressMessage("Style", "VSTHRD200:Use \"Async\" suffix for async methods", Justification = "Test methods do not need to follow this convention.")]
     public class TelemetryTests
     {
+        private static ServiceBuilder Services => new ServiceBuilder();
+
         [NotNull]
         public TestContext? TestContext { get; set; }
 
@@ -93,7 +97,7 @@ namespace Bicep.LangServer.IntegrationTests
         {
             string text = @"resource cosmosDbAccount 'Microsoft.DocumentDB/databaseAccounts@2021-03-15' = {
   name: 'name'
-  properties: 
+  properties:
 }";
             IDictionary<string, string> properties = new Dictionary<string, string>
             {
@@ -116,7 +120,7 @@ namespace Bicep.LangServer.IntegrationTests
   properties: {
     managedRules: {
       managedRuleSets: [
-        
+
       ]
     }
   }
@@ -160,24 +164,24 @@ namespace Bicep.LangServer.IntegrationTests
                 [uri] = bicepFileContents,
             };
 
-            var compilation = new Compilation(BicepTestConstants.NamespaceProvider, SourceFileGroupingFactory.CreateForFiles(files, uri, BicepTestConstants.FileResolver, BicepTestConstants.BuiltInConfiguration), BicepTestConstants.BuiltInConfiguration);
+            var compilation = Services.BuildCompilation(files, uri);
             var diagnostics = compilation.GetEntrypointSemanticModel().GetAllDiagnostics();
 
             var telemetryEventsListener = new MultipleMessageListener<BicepTelemetryEvent>();
 
-            using var helper = await LanguageServerHelper.StartServerWithClientConnectionAsync(
+            using var helper = await LanguageServerHelper.StartServer(
                 TestContext,
-                options =>
-                {
-                    options.OnTelemetryEvent<BicepTelemetryEvent>(telemetry => telemetryEventsListener.AddMessage(telemetry));
-                },
-                new Server.CreationOptions(NamespaceProvider: BicepTestConstants.NamespaceProvider, FileResolver: new InMemoryFileResolver(files)));
+                options => options.OnTelemetryEvent<BicepTelemetryEvent>(telemetryEventsListener.AddMessage),
+                services => services.WithFileResolver(new InMemoryFileResolver(files)));
             var client = helper.Client;
 
             client.TextDocument.DidOpenTextDocument(TextDocumentParamHelper.CreateDidOpenDocumentParams(documentUri, files[uri], 1));
 
             var bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
+            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
+
+            bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
+            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.BicepFileOpen);
 
             var lineStarts = compilation.SourceFileGrouping.EntryPoint.LineStarts;
 
@@ -208,93 +212,6 @@ namespace Bicep.LangServer.IntegrationTests
         }
 
         [TestMethod]
-        public async Task ChangingLinterRuleDiagnosticLevel_ShouldFireTelemetryEvent()
-        {
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""off""
-        }
-      }
-    }
-  }
-}";
-            var bicepFileContents = @"param storageAccount string = 'testStorageAccount'";
-
-            var bicepTelemetryEvent = await GetTelemetryEventForBicepConfigChange(prevBicepConfigFileContents, curBicepConfigFileContents, bicepFileContents);
-
-            IDictionary<string, string> properties = new Dictionary<string, string>
-                {
-                    { "rule", "no-unused-params" },
-                    { "previousDiagnosticLevel", "info" },
-                    { "currentDiagnosticLevel", "off" }
-                };
-
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateChangeInBicepConfig);
-            bicepTelemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public async Task ChangingOverallLinterState_ShouldFireTelemetryEvent()
-        {
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var bicepFileContents = @"param storageAccount string = 'testStorageAccount'";
-
-            var bicepTelemetryEvent = await GetTelemetryEventForBicepConfigChange(prevBicepConfigFileContents, curBicepConfigFileContents, bicepFileContents);
-
-            IDictionary<string, string> properties = new Dictionary<string, string>
-                {
-                    { "previousState", "true" },
-                    { "currentState", "false" }
-                };
-
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-            bicepTelemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
         public async Task BicepFileOpen_ShouldFireTelemetryEvent()
         {
             var bicepConfigFileContents = @"{
@@ -304,108 +221,329 @@ namespace Bicep.LangServer.IntegrationTests
       ""enabled"": true,
       ""rules"": {
         ""no-unused-params"": {
-          ""level"": ""info""
+          ""level"": ""warning""
         },
         ""no-unused-vars"": {
           ""level"": ""info""
+        },
+        ""no-loc-expr-outside-params"": {
+            ""level"": ""none""
+        },
+        ""use-recent-api-versions"": {
+            ""level"": ""off""
         }
       }
     }
   }
 }";
-            var bicepFileContents = @"param storageAccount string = 'testStorageAccount'";
 
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            var mainBicepFileContents = @"param appInsightsName string = 'testAppInsightsName'
 
-            var bicepFilePath = FileHelper.SaveResultFile(TestContext, "main.bicep", bicepFileContents, testOutputPath);
-            var documentUri = DocumentUri.FromFileSystemPath(bicepFilePath);
+var deployGroups = true
 
-            var bicepConfigFilePath = FileHelper.SaveResultFile(TestContext, "bicepconfig.json", bicepConfigFileContents, testOutputPath);
-            var bicepConfigUri = DocumentUri.FromFileSystemPath(bicepConfigFilePath).ToUri();
+resource applicationInsights 'Microsoft.Insights/components@2015-05-01' = {
+  name: appInsightsName
+#disable-next-line no-hardcoded-location
+  location: 'West US'
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+  }
+  resource favorites 'favorites@2015-05-01'{
+    name: 'testName'
+  }
+}
 
-            var diagsListener = new MultipleMessageListener<PublishDiagnosticsParams>();
-            var telemetryReceived = new TaskCompletionSource<BicepTelemetryEvent>();
+module apimGroups 'groups.bicep' = if (deployGroups) {
+  name: 'apimGroups'
+}
 
-            using var helper = await LanguageServerHelper.StartServerWithClientConnectionAsync(
-                TestContext,
-                options =>
-                {
-                    options.OnPublishDiagnostics(diags => diagsListener.AddMessage(diags));
-                    options.OnTelemetryEvent<BicepTelemetryEvent>(telemetry => telemetryReceived.SetResult(telemetry));
-                });
-            var client = helper.Client;
+param location string = 'testLocation'
 
-            client.TextDocument.DidOpenTextDocument(TextDocumentParamHelper.CreateDidOpenDocumentParams(documentUri, bicepFileContents, 1));
+var vmProperties = {
+  diagnosticsProfile: {
+    bootDiagnostics: {
+      enabled: 123
+      storageUri: true
+      unknownProp: 'asdf'
+    }
+  }
+  evictionPolicy: 'Deallocate'
+}
+resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
+  name: 'vm'
+#disable-next-line no-hardcoded-location
+  location: 'West US'
+#disable-next-line BCP036 BCP037
+  properties: vmProperties
+}
 
-            var diagsParams = await diagsListener.WaitNext();
-            diagsParams.Uri.Should().Be(documentUri);
+#disable-next-line";
 
-            var bicepTelemetryEvent = await IntegrationTestHelper.WithTimeoutAsync(telemetryReceived.Task);
+            var referencedBicepFileContents = @"resource parentAPIM 'Microsoft.ApiManagement/service@2019-01-01' existing = {
+  name: 'testApimInstanceName'
+}
 
-            IDictionary<string, string> properties = new Dictionary<string, string>
+resource apimGroup 'Microsoft.ApiManagement/service/groups@2020-06-01-preview' = {
+  name: 'apiManagement/groups'
+}
+
+param storageAccount string = 'testStorageAccount'
+param location string = 'testLocation'
+
+var useDefaultSettings = true";
+            var linterRuleStateOnBicepFileOpenTelemetryEventProperties = new Dictionary<string, string>
             {
                 { "enabled", "true" },
                 { "simplify-interpolation", "warning" },
                 { "no-unused-vars", "info" },
                 { "no-hardcoded-env-urls", "warning" },
-                { "no-unused-params", "info" },
+                { "no-unused-params", "warning" },
                 { "prefer-interpolation", "warning" },
-                { "use-protectedsettings-for-commandtoexecute-secrets", "warning" },
+                { "protect-commandtoexecute-secrets", "warning" },
                 { "no-unnecessary-dependson", "warning" },
                 { "adminusername-should-not-be-literal", "warning" },
                 { "use-stable-vm-image", "warning" },
-                { "secure-parameter-default", "warning" }
+                { "secure-parameter-default", "warning" },
+                { "outputs-should-not-contain-secrets", "warning" },
+                { "explicit-values-for-loc-params", "warning" },
+                { "no-loc-expr-outside-params", "none" },
+                { "no-hardcoded-location", "warning" }
             };
-
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
-            bicepTelemetryEvent.Properties.Should().Equal(properties);
+            var bicepFileOpenTelemetryEventProperties = new Dictionary<string, string>
+            {
+                { "modules", "1" },
+                { "parameters", "2" },
+                { "resources", "3" },
+                { "variables", "2" },
+                { "fileSizeInBytes", "895" },
+                { "lineCount", "42" },
+                {
+                    // #disable-next-line
+                    //   => Expected at least one diagnostic code at this location. Valid format is "#disable-next-line diagnosticCode1 diagnosticCode2 ..."bicep(BCP226)
+                    // resource favorites 'favorites@2015-05-01'{
+                    //   => Expected the "=" character at this location.
+                    "errors", "2"
+                },
+                {
+                    // param location string = 'testLocation'
+                    //   => Parameter "location" is declared but never used.
+                    // location: resourceGroup().location
+                    //   => Use a parameter here instead of 'resourceGroup().location'. 'resourceGroup().location' and 'deployment().location' should only be used as a default value for parameters.
+                    "warnings",
+                    "1"
+                },
+                { "modulesInReferencedFiles", "0" },
+                { "parentResourcesInReferencedFiles", "2" },
+                { "parametersInReferencedFiles", "2" },
+                { "variablesInReferencedFiles", "1" },
+                { "lineCountOfReferencedFiles", "12" },
+                { "disableNextLineCount", "4" },
+                { "disableNextLineCodes", "{\"no-hardcoded-location\":2,\"BCP036\":1,\"BCP037\":1}" },
+                { "disableNextLineCountInReferencedFiles", "0" },
+                { "disableNextLineCodesInReferencedFiles", "{}" }
+            };
+            await VerifyBicepFileOpenTelemetry(
+                bicepConfigFileContents,
+                mainBicepFileContents,
+                referencedBicepFileContents,
+                linterRuleStateOnBicepFileOpenTelemetryEventProperties,
+                bicepFileOpenTelemetryEventProperties);
         }
 
-        private async Task<BicepTelemetryEvent> GetTelemetryEventForBicepConfigChange(string prevBicepConfigFileContents, string curBicepConfigFileContents, string bicepFileContents)
+        [TestMethod]
+        public async Task BicepFileOpen_VerifyDisableNextLineTelemetryPropertiesInReferencedFiles()
         {
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            var mainBicepFileContents = @"param appInsightsName string = 'testAppInsightsName'
 
-            var bicepFilePath = FileHelper.SaveResultFile(TestContext, "main.bicep", bicepFileContents, testOutputPath);
-            var documentUri = DocumentUri.FromFileSystemPath(bicepFilePath);
+var deployGroups = true
 
-            var bicepConfigFilePath = FileHelper.SaveResultFile(TestContext, "bicepconfig.json", prevBicepConfigFileContents, testOutputPath);
-            var bicepConfigUri = DocumentUri.FromFileSystemPath(bicepConfigFilePath).ToUri();
+resource applicationInsights 'Microsoft.Insights/components@2015-05-01' = {
+  name: appInsightsName
+#disable-next-line no-hardcoded-location
+  location: 'West US'
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+  }
+  resource favorites 'favorites@2015-05-01'{
+    name: 'testName'
+  }
+}
 
-            var diagsListener = new MultipleMessageListener<PublishDiagnosticsParams>();
+module apimGroups 'groups.bicep' = if (deployGroups) {
+  name: 'apimGroups'
+}";
+            var referencedBicepFileContents = @"resource parentAPIM 'Microsoft.ApiManagement/service@2019-01-01' existing = {
+  name: 'testApimInstanceName'
+}
+
+resource apimGroup 'Microsoft.ApiManagement/service/groups@2020-06-01-preview' = {
+  name: 'apiManagement/groups'
+}
+
+#disable-next-line no-unused-params
+param storageAccount string = 'testStorageAccount'
+#disable-next-line no-unused-params
+param location string = 'testLocation'
+
+#disable-next-line no-unused-vars
+var useDefaultSettings = true";
+            var bicepFileOpenTelemetryEventProperties = new Dictionary<string, string>
+            {
+                { "disableNextLineCount", "1" },
+                { "disableNextLineCodes", "{\"no-hardcoded-location\":1}" },
+                { "disableNextLineCountInReferencedFiles", "3" },
+                { "disableNextLineCodesInReferencedFiles", "{\"no-unused-params\":2,\"no-unused-vars\":1}" }
+            };
+            await VerifyBicepFileOpenTelemetry(
+                null,
+                mainBicepFileContents,
+                referencedBicepFileContents,
+                null,
+                bicepFileOpenTelemetryEventProperties);
+        }
+
+        [TestMethod]
+        public async Task BicepFileOpen_WithDuplicateCodesInDisableNextLineDirectives_VerifyTelemetryProperties()
+        {
+            var mainBicepFileContents = @"param appInsightsName string = 'testAppInsightsName'
+
+var deployGroups = true
+
+resource applicationInsights 'Microsoft.Insights/components@2015-05-01' = {
+  name: appInsightsName
+#disable-next-line no-hardcoded-location no-hardcoded-location
+  location: 'West US'
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+  }
+  resource favorites 'favorites@2015-05-01'{
+    name: 'testName'
+  }
+}
+
+module apimGroups 'groups.bicep' = if (deployGroups) {
+  name: 'apimGroups'
+}";
+            var referencedBicepFileContents = @"resource parentAPIM 'Microsoft.ApiManagement/service@2019-01-01' existing = {
+  name: 'testApimInstanceName'
+}
+
+resource apimGroup 'Microsoft.ApiManagement/service/groups@2020-06-01-preview' = {
+  name: 'apiManagement/groups'
+}
+
+#disable-next-line no-unused-params no-unused-params
+param storageAccount string = 'testStorageAccount'
+
+#disable-next-line no-unused-vars
+var useDefaultSettings = true";
+            var bicepFileOpenTelemetryEventProperties = new Dictionary<string, string>
+            {
+                { "disableNextLineCount", "1" },
+                { "disableNextLineCodes", "{\"no-hardcoded-location\":1}" },
+                { "disableNextLineCountInReferencedFiles", "2" },
+                { "disableNextLineCodesInReferencedFiles", "{\"no-unused-params\":1,\"no-unused-vars\":1}" }
+            };
+            await VerifyBicepFileOpenTelemetry(
+                null,
+                mainBicepFileContents,
+                referencedBicepFileContents,
+                null,
+                bicepFileOpenTelemetryEventProperties);
+        }
+
+        [TestMethod]
+        public async Task BicepFileOpen_WithNoDisableNextLineDirectives_VerifyTelemetryProperties()
+        {
+            var mainBicepFileContents = @"param appInsightsName string = 'testAppInsightsName'
+
+var deployGroups = true
+
+resource applicationInsights 'Microsoft.Insights/components@2015-05-01' = {
+  name: appInsightsName
+  location: 'West US'
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+  }
+  resource favorites 'favorites@2015-05-01'{
+    name: 'testName'
+  }
+}
+
+module apimGroups 'groups.bicep' = if (deployGroups) {
+  name: 'apimGroups'
+}";
+            var referencedBicepFileContents = @"resource parentAPIM 'Microsoft.ApiManagement/service@2019-01-01' existing = {
+  name: 'testApimInstanceName'
+}
+
+resource apimGroup 'Microsoft.ApiManagement/service/groups@2020-06-01-preview' = {
+  name: 'apiManagement/groups'
+}";
+            var bicepFileOpenTelemetryEventProperties = new Dictionary<string, string>
+            {
+                { "disableNextLineCount", "0" },
+                { "disableNextLineCodes", "{}" },
+                { "disableNextLineCountInReferencedFiles", "0" },
+                { "disableNextLineCodesInReferencedFiles", "{}" }
+            };
+            await VerifyBicepFileOpenTelemetry(
+                null,
+                mainBicepFileContents,
+                referencedBicepFileContents,
+                null,
+                bicepFileOpenTelemetryEventProperties);
+        }
+
+        private async Task VerifyBicepFileOpenTelemetry(
+            string? bicepConfigFileContents,
+            string mainBicepFileContents,
+            string referencedBicepFileContents,
+            IDictionary<string, string>? linterRuleStateOnBicepFileOpenTelemetryEventProperties,
+            IDictionary<string, string> bicepFileOpenTelemetryEventProperties)
+        {
+            var testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
+
+            if (bicepConfigFileContents is not null)
+            {
+                FileHelper.SaveResultFile(TestContext, "bicepconfig.json", bicepConfigFileContents, testOutputPath);
+            }
+
+            var fileSystemDict = new Dictionary<Uri, string>();
+
+            var mainBicepFilePath = FileHelper.SaveResultFile(TestContext, "main.bicep", mainBicepFileContents, testOutputPath);
+            var mainUri = DocumentUri.FromFileSystemPath(mainBicepFilePath);
+            fileSystemDict[mainUri.ToUri()] = mainBicepFileContents;
+
+            var referencedBicepFilePath = FileHelper.SaveResultFile(TestContext, "groups.bicep", referencedBicepFileContents, testOutputPath);
+            var moduleUri = DocumentUri.FromFileSystemPath(referencedBicepFilePath);
+            fileSystemDict[moduleUri.ToUri()] = referencedBicepFileContents;
+
             var telemetryEventsListener = new MultipleMessageListener<BicepTelemetryEvent>();
 
-            using var helper = await LanguageServerHelper.StartServerWithClientConnectionAsync(
+            using var helper = await LanguageServerHelper.StartServer(
                 TestContext,
-                options =>
-                {
-                    options.OnPublishDiagnostics(diags => diagsListener.AddMessage(diags));
-                    options.OnTelemetryEvent<BicepTelemetryEvent>(telemetry => telemetryEventsListener.AddMessage(telemetry));
-                });
+                options => options.OnTelemetryEvent<BicepTelemetryEvent>(telemetryEventsListener.AddMessage),
+                services => services.WithFileResolver(new InMemoryFileResolver(fileSystemDict)));
             var client = helper.Client;
 
-            client.TextDocument.DidOpenTextDocument(TextDocumentParamHelper.CreateDidOpenDocumentParams(documentUri, bicepFileContents, 1));
+            client.TextDocument.DidOpenTextDocument(TextDocumentParamHelper.CreateDidOpenDocumentParams(mainUri, fileSystemDict[mainUri.ToUri()], 1));
 
             var bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
 
-            var diagsParams = await diagsListener.WaitNext();
-            diagsParams.Uri.Should().Be(documentUri);
-
-            FileHelper.SaveResultFile(TestContext, "bicepconfig.json", curBicepConfigFileContents, testOutputPath);
-
-            client.Workspace.DidChangeWatchedFiles(new DidChangeWatchedFilesParams
+            if (linterRuleStateOnBicepFileOpenTelemetryEventProperties is not null)
             {
-                Changes = new Container<FileEvent>(new FileEvent
-                {
-                    Type = FileChangeType.Changed,
-                    Uri = bicepConfigUri,
-                })
-            });
+                bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
+                bicepTelemetryEvent.Properties.Should().Contain(linterRuleStateOnBicepFileOpenTelemetryEventProperties);
+            }
 
-            diagsParams = await diagsListener.WaitNext();
-            diagsParams.Uri.Should().Be(documentUri);
-
-            return await telemetryEventsListener.WaitNext();
+            bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
+            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.BicepFileOpen);
+            bicepTelemetryEvent.Properties.Should().Contain(bicepFileOpenTelemetryEventProperties);
         }
 
         private async Task<BicepTelemetryEvent> ResolveCompletionAsync(string text, string prefix, Position position)
@@ -413,13 +551,10 @@ namespace Bicep.LangServer.IntegrationTests
             var fileSystemDict = new Dictionary<Uri, string>();
             var telemetryEventsListener = new MultipleMessageListener<BicepTelemetryEvent>();
 
-            using var helper = await LanguageServerHelper.StartServerWithClientConnectionAsync(
+            using var helper = await LanguageServerHelper.StartServer(
                 TestContext,
-                options =>
-                {
-                    options.OnTelemetryEvent<BicepTelemetryEvent>(telemetry => telemetryEventsListener.AddMessage(telemetry));
-                },
-                new Server.CreationOptions(NamespaceProvider: BicepTestConstants.NamespaceProvider, FileResolver: new InMemoryFileResolver(fileSystemDict)));
+                options => options.OnTelemetryEvent<BicepTelemetryEvent>(telemetryEventsListener.AddMessage),
+                services => services.WithFileResolver(new InMemoryFileResolver(fileSystemDict)));
             var client = helper.Client;
 
             var mainUri = DocumentUri.FromFileSystemPath("/main.bicep");
@@ -428,7 +563,10 @@ namespace Bicep.LangServer.IntegrationTests
             client.TextDocument.DidOpenTextDocument(TextDocumentParamHelper.CreateDidOpenDocumentParams(mainUri, fileSystemDict[mainUri.ToUri()], 1));
 
             var bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
-            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
+            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
+
+            bicepTelemetryEvent = await telemetryEventsListener.WaitNext();
+            bicepTelemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.BicepFileOpen);
 
             var completions = await client.RequestCompletion(new CompletionParams
             {

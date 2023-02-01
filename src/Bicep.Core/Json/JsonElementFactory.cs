@@ -3,7 +3,6 @@
 
 using System;
 using System.IO;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace Bicep.Core.Json
@@ -29,7 +28,7 @@ namespace Bicep.Core.Json
             return document.RootElement.Clone();
         }
 
-        public static JsonElement CreateElement(Stream utf8Json, JsonDocumentOptions? options = null)
+        public static JsonElement CreateElementFromStream(Stream utf8Json, JsonDocumentOptions? options = null)
         {
             using var document = JsonDocument.Parse(utf8Json, options ?? DefaultJsonDocumentOptions);
 

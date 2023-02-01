@@ -11,21 +11,19 @@ using System.Text;
 using System.Threading.Tasks;
 using Bicep.Core;
 using Bicep.Core.Extensions;
-using Bicep.Core.Features;
 using Bicep.Core.FileSystem;
-using Bicep.Core.Navigation;
 using Bicep.Core.Parsing;
 using Bicep.Core.Samples;
-using Bicep.Core.Semantics;
 using Bicep.Core.Semantics.Namespaces;
 using Bicep.Core.Text;
 using Bicep.Core.UnitTests;
 using Bicep.Core.UnitTests.Assertions;
+using Bicep.Core.UnitTests.FileSystem;
 using Bicep.Core.UnitTests.Utils;
 using Bicep.Core.Workspaces;
 using Bicep.LangServer.IntegrationTests.Completions;
+using Bicep.LangServer.IntegrationTests.Helpers;
 using Bicep.LanguageServer.Extensions;
-using Bicep.LanguageServer.Utils;
 using FluentAssertions;
 using FluentAssertions.Execution;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -40,10 +38,21 @@ using Range = OmniSharp.Extensions.LanguageServer.Protocol.Models.Range;
 namespace Bicep.LangServer.IntegrationTests
 {
     [TestClass]
-    [SuppressMessage("Style", "VSTHRD200:Use \"Async\" suffix for async methods", Justification = "Test methods do not need to follow this convention.")]
     public class CompletionTests
     {
-        public static readonly INamespaceProvider NamespaceProvider = BicepTestConstants.NamespaceProvider;
+        private static ServiceBuilder Services => new ServiceBuilder();
+
+        private static readonly SharedLanguageHelperManager ServerWithNamespaceProvider = new();
+
+        private static readonly SharedLanguageHelperManager ServerWithNamespaceAndTestResolver = new();
+
+        private static readonly SharedLanguageHelperManager DefaultServer = new();
+
+        private static readonly SharedLanguageHelperManager ServerWithExtensibilityEnabled = new();
+
+        private static readonly SharedLanguageHelperManager ServerWithTypesEnabled = new();
+
+        private static readonly SharedLanguageHelperManager ServerWithBuiltInTypes = new();
 
         [NotNull]
         public TestContext? TestContext { get; set; }
@@ -58,16 +67,52 @@ namespace Bicep.LangServer.IntegrationTests
             return $"{info.Name}_{((DataSet)row[0]).Name}_{row[1]}";
         }
 
+        [ClassInitialize]
+        public static void ClassInitialize(TestContext testContext)
+        {
+            ServerWithNamespaceProvider.Initialize(async () => await MultiFileLanguageServerHelper.StartLanguageServer(testContext));
+
+            ServerWithNamespaceAndTestResolver.Initialize(async () => await MultiFileLanguageServerHelper.StartLanguageServer(testContext));
+
+            DefaultServer.Initialize(async () => await MultiFileLanguageServerHelper.StartLanguageServer(testContext));
+
+            ServerWithExtensibilityEnabled.Initialize(
+                async () => await MultiFileLanguageServerHelper.StartLanguageServer(
+                    testContext,
+                    services => services.WithFeatureOverrides(new(testContext, ExtensibilityEnabled: true))));
+
+            ServerWithTypesEnabled.Initialize(
+                async () => await MultiFileLanguageServerHelper.StartLanguageServer(
+                    testContext,
+                    services => services.WithFeatureOverrides(new(testContext, UserDefinedTypesEnabled: true))));
+
+            ServerWithBuiltInTypes.Initialize(
+                async () => await MultiFileLanguageServerHelper.StartLanguageServer(
+                    testContext,
+                    services => services.WithNamespaceProvider(BuiltInTestTypes.Create())));
+        }
+
+        [ClassCleanup]
+        public static async Task ClassCleanup()
+        {
+            await ServerWithNamespaceProvider.DisposeAsync();
+            await ServerWithNamespaceAndTestResolver.DisposeAsync();
+            await DefaultServer.DisposeAsync();
+            await ServerWithExtensibilityEnabled.DisposeAsync();
+            await ServerWithTypesEnabled.DisposeAsync();
+            await ServerWithBuiltInTypes.DisposeAsync();
+        }
+
         [TestMethod]
         public async Task EmptyFileShouldProduceDeclarationCompletions()
         {
             const string expectedSetName = "declarations";
             var uri = DocumentUri.From($"/{this.TestContext.TestName}");
 
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, string.Empty, uri);
-            var client = helper.Client;
+            var helper = await DefaultServer.GetAsync();
+            await helper.OpenFileOnceAsync(this.TestContext, string.Empty, uri);
 
-            var actual = await GetActualCompletions(client, uri, new Position(0, 0));
+            var actual = await GetActualCompletions(helper.Client, uri, new Position(0, 0));
             var actualLocation = FileHelper.SaveResultFile(this.TestContext, $"{this.TestContext.TestName}_{expectedSetName}", actual.ToString(Formatting.Indented));
 
             var expectedStr = DataSets.Completions.TryGetValue(GetFullSetName(expectedSetName));
@@ -86,7 +131,7 @@ namespace Bicep.LangServer.IntegrationTests
         [TestCategory(BaselineHelper.BaselineTestCategory)]
         public async Task ValidateSnippetCompletionAfterPlaceholderReplacements(CompletionData completionData)
         {
-            string pathPrefix = $"Completions/SnippetTemplates/{completionData.Prefix}";
+            string pathPrefix = $"Files/SnippetTemplates/{completionData.Prefix}";
 
             var outputDirectory = FileHelper.SaveEmbeddedResourcesWithPathPrefix(TestContext, typeof(CompletionTests).Assembly, pathPrefix);
 
@@ -96,7 +141,7 @@ namespace Bicep.LangServer.IntegrationTests
 
             var bicepContents = await File.ReadAllTextAsync(bicepFileName);
             bicepContents = StringUtils.ReplaceNewlines(bicepContents, "\n");
-            var cursor = bicepContents.IndexOf("// Insert snippet here");
+            (bicepContents, var cursor) = ParserHelper.GetFileWithSingleCursor(bicepContents, "// Insert snippet here");
 
             // Request the expected completion from the server, and ensure it is unique + valid
             var completionText = await RequestSnippetCompletion(bicepFileName, completionData, bicepContents, cursor);
@@ -115,11 +160,10 @@ namespace Bicep.LangServer.IntegrationTests
                 File.Exists(combinedFileName).Should().BeTrue($"Combined snippet file \"{combinedSourceFileName}\" should be checked in");
 
                 var combinedFileUri = PathHelper.FilePathToFileUrl(combinedFileName);
-                var sourceFileGrouping = SourceFileGroupingFactory.CreateForFiles(new Dictionary<Uri, string>
+                var compilation = Services.BuildCompilation(new Dictionary<Uri, string>
                 {
                     [combinedFileUri] = bicepContentsReplaced,
-                }, combinedFileUri, BicepTestConstants.FileResolver, BicepTestConstants.BuiltInConfiguration);
-                var compilation = new Compilation(NamespaceProvider, sourceFileGrouping, BicepTestConstants.BuiltInConfiguration);
+                }, combinedFileUri);
                 var diagnostics = compilation.GetEntrypointSemanticModel().GetAllDiagnostics();
 
                 var sourceTextWithDiags = OutputHelper.AddDiagsToSourceText(bicepContentsReplaced, "\n", diagnostics, diag => OutputHelper.GetDiagLoggingString(bicepContentsReplaced, outputDirectory, diag));
@@ -149,15 +193,10 @@ namespace Bicep.LangServer.IntegrationTests
             var documentUri = DocumentUri.FromFileSystemPath(bicepFileName);
             var bicepFile = SourceFileFactory.CreateBicepFile(documentUri.ToUri(), placeholderFile);
 
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(
-                this.TestContext,
-                placeholderFile,
-                documentUri,
-                null,
-                creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
+            var helper = await ServerWithNamespaceProvider.GetAsync();
+            await helper.OpenFileOnceAsync(this.TestContext, placeholderFile, documentUri);
 
-            var completions = await client.RequestCompletion(new CompletionParams
+            var completions = await helper.Client.RequestCompletion(new CompletionParams
             {
                 TextDocument = documentUri,
                 Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, cursor),
@@ -187,14 +226,15 @@ namespace Bicep.LangServer.IntegrationTests
 
             var uri = DocumentUri.FromFileSystemPath(entryPoint);
 
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, dataSet.Bicep, uri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider, FileResolver: BicepTestConstants.FileResolver));
-            var client = helper.Client;
+            var helper = await ServerWithNamespaceAndTestResolver.GetAsync();
+
+            await helper.OpenFileOnceAsync(this.TestContext, dataSet.Bicep, uri);
 
             var intermediate = new List<(Position position, JToken actual)>();
 
             foreach (var position in positions)
             {
-                var actual = await GetActualCompletions(client, uri, position);
+                var actual = await GetActualCompletions(helper.Client, uri, position);
 
                 intermediate.Add((position, actual));
             }
@@ -213,7 +253,7 @@ hel|lo
 '''|
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -223,7 +263,7 @@ hel|lo
 var interpolatedString = 'abc${|true}def${|}ghi${res|}xyz'
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsNonEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsNonEmpty, '|');
         }
 
         [TestMethod]
@@ -234,7 +274,7 @@ var test = |// comment here
 var test2 = |/* block comment */|
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsNonEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsNonEmpty, '|');
         }
 
         [TestMethod]
@@ -250,7 +290,7 @@ resource testRes 'Test.Rp/readWriteTests@2020-01-01' = {|
 output baz object = {|
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -261,23 +301,14 @@ var test = /|/ comment here|
 var test2 = /|* block c|omment *|/
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
         public async Task VerifyResourceBodyCompletionWithExistingKeywordDoesNotIncludeCustomSnippet()
         {
             string text = "resource aksCluster 'Microsoft.ContainerService/managedClusters@2021-03-01' existing = ";
-
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), text);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, text, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-
-            var completions = await client.RequestCompletion(new CompletionParams
-            {
-                TextDocument = new TextDocumentIdentifier(bicepFile.FileUri),
-                Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, text.Length),
-            });
+            var completions = await RunSingleCompletionScenarioTest(this.TestContext, ServerWithNamespaceProvider, text, text.Length);
 
             completions.Should().SatisfyRespectively(
                 c =>
@@ -315,45 +346,47 @@ var test2 = /|* block c|omment *|/
 
   resource automationCredential 'credentials@2019-06-01' = |
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                (completionLists) =>
+                {
+                    completionLists.Count().Should().Be(1);
 
-            completionLists.Count().Should().Be(1);
+                    var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
 
-            var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
-
-            snippetCompletions.Should().SatisfyRespectively(
-                c =>
-                {
-                    c.Label.Should().Be("{}");
+                    snippetCompletions.Should().SatisfyRespectively(
+                        c =>
+                        {
+                            c.Label.Should().Be("{}");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("snippet");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("required-properties");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("if");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("for");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("for-indexed");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("for-filtered");
+                        });
                 },
-                c =>
-                {
-                    c.Label.Should().Be("snippet");
-                },
-                c =>
-                {
-                    c.Label.Should().Be("required-properties");
-                },
-                c =>
-                {
-                    c.Label.Should().Be("if");
-                },
-                c =>
-                {
-                    c.Label.Should().Be("for");
-                },
-                c =>
-                {
-                    c.Label.Should().Be("for-indexed");
-                },
-                c =>
-                {
-                    c.Label.Should().Be("for-filtered");
-                });
+                '|');
         }
 
         [TestMethod]
@@ -365,23 +398,23 @@ var test2 = /|* block c|omment *|/
 
   resource automationCredential 'credentials@2019-06-01' = |
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
-
-            completionLists.Count().Should().Be(1);
-
-            var snippetCompletion = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet && x.Label == "snippet");
-
-            snippetCompletion.Should().SatisfyRespectively(
-                c =>
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists =>
                 {
-                    c.Label.Should().Be("snippet");
-                    c.Detail.Should().Be("Automation Credential");
-                    c.InsertTextFormat.Should().Be(InsertTextFormat.Snippet);
-                    c.TextEdit?.TextEdit?.NewText?.Should().BeEquivalentToIgnoringNewlines(@"{
+                    completionLists.Count().Should().Be(1);
+
+                    var snippetCompletion = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet && x.Label == "snippet");
+
+                    snippetCompletion.Should().SatisfyRespectively(
+                        c =>
+                        {
+                            c.Label.Should().Be("snippet");
+                            c.Detail.Should().Be("Automation Credential");
+                            c.InsertTextFormat.Should().Be(InsertTextFormat.Snippet);
+                            c.TextEdit?.TextEdit?.NewText?.Should().BeEquivalentToIgnoringNewlines(@"{
   name: ${3:'name'}
   properties: {
     userName: ${4:'userName'}
@@ -389,7 +422,9 @@ var test2 = /|* block c|omment *|/
     description: ${6:'description'}
   }
 }");
-                });
+                        });
+                },
+                '|');
         }
 
         [TestMethod]
@@ -401,23 +436,23 @@ var test2 = /|* block c|omment *|/
 
   |
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
-
-            completionLists.Count().Should().Be(1);
-
-            var snippetCompletion = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet && x.Label == "res-automation-cred");
-
-            snippetCompletion.Should().SatisfyRespectively(
-                c =>
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists =>
                 {
-                    c.Label.Should().Be("res-automation-cred");
-                    c.Detail.Should().Be("Automation Credential");
-                    c.InsertTextFormat.Should().Be(InsertTextFormat.Snippet);
-                    c.TextEdit?.TextEdit?.NewText?.Should().BeEquivalentToIgnoringNewlines(@"resource ${2:automationCredential} 'credentials@2019-06-01' = {
+                    completionLists.Count().Should().Be(1);
+
+                    var snippetCompletion = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet && x.Label == "res-automation-cred");
+
+                    snippetCompletion.Should().SatisfyRespectively(
+                        c =>
+                        {
+                            c.Label.Should().Be("res-automation-cred");
+                            c.Detail.Should().Be("Automation Credential");
+                            c.InsertTextFormat.Should().Be(InsertTextFormat.Snippet);
+                            c.TextEdit?.TextEdit?.NewText?.Should().BeEquivalentToIgnoringNewlines(@"resource ${2:automationCredential} 'credentials@2019-06-01' = {
   name: ${3:'name'}
   properties: {
     userName: ${4:'userName'}
@@ -425,23 +460,16 @@ var test2 = /|* block c|omment *|/
     description: ${6:'description'}
   }
 }");
-                });
+                        });
+                },
+                '|');
         }
 
         [TestMethod]
         public async Task VerifyResourceBodyCompletionWithoutExistingKeywordIncludesCustomSnippet()
         {
             string text = @"resource aksCluster 'Microsoft.ContainerService/managedClusters@2021-03-01' = ";
-
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), text);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, text, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-
-            var completions = await client.RequestCompletion(new CompletionParams
-            {
-                TextDocument = new TextDocumentIdentifier(bicepFile.FileUri),
-                Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, text.Length),
-            });
+            var completions = await RunSingleCompletionScenarioTest(this.TestContext, ServerWithNamespaceProvider, text, text.Length);
 
             completions.Should().SatisfyRespectively(
                 c =>
@@ -478,15 +506,7 @@ var test2 = /|* block c|omment *|/
         public async Task VerifyResourceBodyCompletionWithDiscriminatedObjectTypeContainsRequiredPropertiesSnippet()
         {
             string text = @"resource deploymentScripts 'Microsoft.Resources/deploymentScripts@2020-10-01'=";
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), text);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, text, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-
-            var completions = await client.RequestCompletion(new CompletionParams
-            {
-                TextDocument = new TextDocumentIdentifier(bicepFile.FileUri),
-                Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, text.Length),
-            });
+            var completions = await RunSingleCompletionScenarioTest(this.TestContext, ServerWithNamespaceProvider, text, text.Length);
 
             completions.Should().SatisfyRespectively(
                 c =>
@@ -556,22 +576,27 @@ output string test = testRes.|
 output string test2 = testRes.properties.|
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports writing.")),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource api version"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource id"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource name"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("properties property"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource type")),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports reading."),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."))));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports writing.")),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource api version"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource id"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource name"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("properties property"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("The resource type")),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports reading."),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."))),
+                '|');
         }
 
         [TestMethod]
@@ -588,20 +613,48 @@ resource testRes 'Test.Rp/readWriteTests@2020-01-01' = {
 output string test2 = testRes.properties.|
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d =>
-                        {
-                            d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required.");
-                            d.Preselect.Should().BeTrue();
-                        },
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports writing.")),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports reading."),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
-                        d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."))));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d =>
+                            {
+                                d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required.");
+                                d.Preselect.Should().BeTrue();
+                            },
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports writing.")),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which only supports reading."),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which supports reading AND writing!"),
+                            d => d.Documentation!.MarkupContent!.Value.Should().Contain("This is a property which is required."))),
+                '|');
+        }
+
+        [TestMethod]
+        public async Task Nonnull_assertion_operator_unwraps_union_with_null()
+        {
+            var fileWithCursors = @"
+param foos (null | { bar: { baz: { quux: 'quux' } } })[]
+
+var bar = foos[0]!.ǂ
+var baz = foos[0]!.bar.ǂ
+var quux = foos[0]!.bar.baz.ǂ
+";
+
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithTypesEnabled,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        d => d.Single().Label.Should().Be("bar"),
+                        d => d.Single().Label.Should().Be("baz"),
+                        d => d.Single().Label.Should().Be("quux")),
+                'ǂ');
         }
 
         [TestMethod]
@@ -636,12 +689,72 @@ resource testRes5 'Test.Rp/readWriteTests@2020-01-01' |= {
             }
 
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d))));
+            await RunCompletionScenarioTest(this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d)),
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(d => AssertExistingKeywordCompletion(d))),
+                '|');
+        }
+
+        [TestMethod]
+        public async Task Partial_identifier_resource_type_completions_work()
+        {
+            {
+                var fileWithCursors = @"
+resource myRes Te|st
+";
+
+                var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+                var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+                var completions = await file.RequestCompletion(cursor);
+
+                var updatedFile = file.ApplyCompletion(completions, "'Test.Rp/basicTests'");
+                updatedFile.Should().HaveSourceText(@"
+resource myRes 'Test.Rp/basicTests@|'
+");
+            }
+        }
+
+        [TestMethod]
+        public async Task Partial_string_resource_type_completions_work()
+        {
+            {
+                var fileWithCursors = @"
+resource myRes 'Test.Rp/ba|si
+";
+
+                var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+                var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+                var completions = await file.RequestCompletion(cursor);
+
+                var updatedFile = file.ApplyCompletion(completions, "'Test.Rp/basicTests'");
+                updatedFile.Should().HaveSourceText(@"
+resource myRes 'Test.Rp/basicTests@|'
+");
+            }
+
+            {
+                var fileWithCursors = @"
+resource myRes 'Test.Rp/basicTests@|
+";
+
+                var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+                var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+                var completions = await file.RequestCompletion(cursor);
+
+                var updatedFile = file.ApplyCompletion(completions, "2020-01-01");
+                updatedFile.Should().HaveSourceText(@"
+resource myRes 'Test.Rp/basicTests@2020-01-01'|
+");
+            }
         }
 
         [TestMethod]
@@ -684,19 +797,54 @@ resource base64 'Microsoft.Foo/foos@2020-09-01' existing | {}
                 item.CommitCharacters.Should().BeNull();
             }
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => AssertEqualsOperatorCompletion(d),
-                        d => AssertExistingKeywordCompletion(d)
-                    ),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => AssertEqualsOperatorCompletion(d),
-                        d => AssertExistingKeywordCompletion(d)
-                    ),
-                    x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
-                        d => AssertEqualsOperatorCompletion(d)
-                    )));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                    fileWithCursors,
+                completions =>
+                        completions.Should().SatisfyRespectively(
+                            x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                                d => AssertEqualsOperatorCompletion(d),
+                                d => AssertExistingKeywordCompletion(d)
+                            ),
+                            x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                                d => AssertEqualsOperatorCompletion(d),
+                                d => AssertExistingKeywordCompletion(d)
+                            ),
+                            x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                                d => AssertEqualsOperatorCompletion(d)
+                            )),
+                '|');
+        }
+
+        [TestMethod]
+        public async Task OutputTypeFollowerWithoCompletionsOffersEquals()
+        {
+
+            var fileWithCursors = @"
+output test string |
+";
+
+            static void AssertEqualsOperatorCompletion(CompletionItem item)
+            {
+                item.Label.Should().Be("=");
+                item.Documentation.Should().BeNull();
+                item.Kind.Should().Be(CompletionItemKind.Operator);
+                item.Preselect.Should().BeTrue();
+                item.TextEdit!.TextEdit!.NewText.Should().Be("=");
+                item.CommitCharacters.Should().BeNull();
+            }
+
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        x => x!.OrderBy(d => d.SortText).Should().SatisfyRespectively(
+                            d => AssertEqualsOperatorCompletion(d)
+                        )),
+                '|');
         }
 
         [TestMethod]
@@ -718,10 +866,15 @@ resource testRes2 'Test.Rp/readWriteTests@2020-01-01' = {
                     .OnlyContain(x => string.Equals(x.TextEdit!.TextEdit!.NewText, x.Label + ':'));
             }
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
                 completions.Should().SatisfyRespectively(
                     l => AssertPropertyNameCompletionsWithColons(l!),
-                    l => AssertPropertyNameCompletionsWithColons(l!)));
+                    l => AssertPropertyNameCompletionsWithColons(l!)),
+                '|');
         }
 
         [TestMethod]
@@ -744,10 +897,15 @@ resource testRes3 'Test.Rp/readWriteTests@2020-01-01' = {
 }
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-               completions.Should().SatisfyRespectively(
-                   l => AssertPropertyNameCompletionsWithoutColons(l!),
-                   l => AssertPropertyNameCompletionsWithoutColons(l!)));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                   completions.Should().SatisfyRespectively(
+                       l => AssertPropertyNameCompletionsWithoutColons(l!),
+                       l => AssertPropertyNameCompletionsWithoutColons(l!)),
+                '|');
         }
 
         [TestMethod]
@@ -761,7 +919,7 @@ resource myRes 'Test.Rp/readWriteTests@2020-01-01' = {|
   }
 |}
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -784,7 +942,7 @@ resource myRes 'Test.Rp/readWriteTests@2020-01-01' = {
                 }
             }
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsContainResourceLabel);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsContainResourceLabel, '|');
         }
 
         [TestMethod]
@@ -797,7 +955,7 @@ resource myRes 'Test.Rp/readWriteTests@2020-01-01' = {
   name: 'myRes'
 }
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -815,7 +973,7 @@ var obj6 = { |
   prop  | : false
  |  }
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -834,7 +992,7 @@ var arr6 = [ |
   |  true
 | ]
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -845,7 +1003,7 @@ var unary = |! | true
 var binary = -1 | |+| | 2
 var ternary = true | |?| | 'yes' | |:| | 'no'
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -855,7 +1013,7 @@ var ternary = true | |?| | 'yes' | |:| | 'no'
 |param foo string
 v|ar expr = 1 + 2
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -874,7 +1032,7 @@ resource storageaccount 'Microsoft.Storage/storageAccounts@2021-02-01' = {
   }
 }
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
 
@@ -886,7 +1044,7 @@ var booleanExp = !|tr|ue| && |fal|se|
 var integerExp = |12|345| + |543|21|
 var nullLit = |n|ull|
 ";
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, AssertAllCompletionsEmpty);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors, AssertAllCompletionsEmpty, '|');
         }
 
         [TestMethod]
@@ -900,19 +1058,19 @@ module bar 'doesNotExist.bicep' = [for item in list:|]
 module bar2 'test.bicep' = [for item in list: |  ]
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
             Uri mainUri = new Uri("file:///main.bicep");
-            var fileResolver = new InMemoryFileResolver(new Dictionary<Uri, string>
+            var files = new Dictionary<Uri, string>
             {
                 [new Uri("file:///test.bicep")] = @"param foo string",
-                [mainUri] = file
-            });
+                [mainUri] = text
+            };
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, file);
-            var creationOptions = new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create(), FileResolver: fileResolver);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: creationOptions);
-            var client = helper.Client;
-            var completions = await RequestCompletions(client, bicepFile, cursors);
+            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, text);
+            using var helper = await LanguageServerHelper.StartServerWithText(this.TestContext, files, bicepFile.FileUri, services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
+
+            var file = new FileRequestHelper(helper.Client, bicepFile);
+            var completions = await file.RequestCompletions(cursors);
 
             completions.Should().SatisfyRespectively(
                 y => y.Should().SatisfyRespectively(
@@ -933,142 +1091,148 @@ module bar2 'test.bicep' = [for item in list: |  ]
         [TestMethod]
         public async Task RequestModulePathCompletions_ArmTemplateFilesInDir_ReturnsCompletionsIncludingArmTemplatePaths()
         {
-            var mainUri = DocumentUri.FromFileSystemPath("/path/to/main.bicep");
-            var armTemplateUri1 = DocumentUri.FromFileSystemPath("/path/to/template1.arm");
-            var armTemplateUri2 = DocumentUri.FromFileSystemPath("/path/to/template2.json");
-            var armTemplateUri3 = DocumentUri.FromFileSystemPath("/path/to/template3.jsonc");
-            var armTemplateUri4 = DocumentUri.FromFileSystemPath("/path/to/template4.json");
-            var armTemplateUri5 = DocumentUri.FromFileSystemPath("/path/to/template5.json");
-            var jsonUri1 = DocumentUri.FromFileSystemPath("/path/to/json1.json");
-            var jsonUri2 = DocumentUri.FromFileSystemPath("/path/to/json2.json");
-            var bicepModuleUri1 = DocumentUri.FromFileSystemPath("/path/to/module1.txt");
-            var bicepModuleUri2 = DocumentUri.FromFileSystemPath("/path/to/module2.bicep");
-            var bicepModuleUri3 = DocumentUri.FromFileSystemPath("/path/to/module3.bicep");
-
-            var (mainFileText, cursors) = ParserHelper.GetFileWithCursors(@"
+            var mainUri = InMemoryFileResolver.GetFileUri("/path/to/main.bicep");
+            var (mainFileText, cursor) = ParserHelper.GetFileWithSingleCursor(@"
 module mod1 './module1.txt' = {}
 module mod2 './template3.jsonc' = {}
 module mod2 './|' = {}
-");
-            var mainFile = SourceFileFactory.CreateBicepFile(mainUri.ToUri(), mainFileText);
+",
+                '|');
+            var mainFile = SourceFileFactory.CreateBicepFile(mainUri, mainFileText);
             var schema = "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#";
 
             var fileTextsByUri = new Dictionary<Uri, string>
             {
-                [mainUri.ToUri()] = mainFileText,
-                [armTemplateUri1.ToUri()] = "",
-                [armTemplateUri2.ToUri()] = @$"{{ ""schema"": ""{schema}"" }}",
-                [armTemplateUri3.ToUri()] = @"{}",
-                [armTemplateUri4.ToUri()] = new string('x', 2000 - schema.Length) + schema,
-                [armTemplateUri5.ToUri()] = new string('x', 2002 - schema.Length) + schema,
-                [jsonUri1.ToUri()] = "{}",
-                [jsonUri2.ToUri()] = @"[{ ""name"": ""value"" }]",
-                [bicepModuleUri1.ToUri()] = "param foo string",
-                [bicepModuleUri2.ToUri()] = "param bar bool",
-                [bicepModuleUri3.ToUri()] = "",
+                [mainUri] = mainFileText,
+                [InMemoryFileResolver.GetFileUri("/path/to/template1.arm")] = "",
+                [InMemoryFileResolver.GetFileUri("/path/to/template2.json")] = @$"{{ ""schema"": ""{schema}"" }}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template3.jsonc")] = @"{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template4.json")] = new string('x', 2000 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/template5.json")] = new string('x', 2002 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/json1.json")] = "{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/json2.json")] = @"[{ ""name"": ""value"" }]",
+                [InMemoryFileResolver.GetFileUri("/path/to/module1.txt")] = "param foo string",
+                [InMemoryFileResolver.GetFileUri("/path/to/module2.bicep")] = "param bar bool",
+                [InMemoryFileResolver.GetFileUri("/path/to/module3.bicep")] = "",
             };
 
-            var fileResolver = new InMemoryFileResolver(fileTextsByUri);
-
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(
+            using var helper = await LanguageServerHelper.StartServerWithText(
                 TestContext,
-                mainFileText,
+                fileTextsByUri,
                 mainUri,
-                creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create(), FileResolver: fileResolver));
-            var client = helper.Client;
+                services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
 
-            var completionLists = await RequestCompletions(client, mainFile, cursors);
-            completionLists.Should().HaveCount(1);
+            var file = new FileRequestHelper(helper.Client, mainFile);
 
-            var completionItems = completionLists.Single()!.Items;
-            completionItems.Should().SatisfyRespectively(
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().SatisfyRespectively(
                 x => x.Label.Should().Be("module2.bicep"),
                 x => x.Label.Should().Be("module3.bicep"),
                 x => x.Label.Should().Be("template1.arm"),
                 x => x.Label.Should().Be("template2.json"),
                 x => x.Label.Should().Be("template3.jsonc"),
-                x => x.Label.Should().Be("template4.json"));
+                x => x.Label.Should().Be("template4.json"),
+                x => x.Label.Should().Be("../"));
+
+            file.ApplyCompletion(completions, "module2.bicep").Should().HaveSourceText(@"
+module mod1 './module1.txt' = {}
+module mod2 './template3.jsonc' = {}
+module mod2 './module2.bicep'| = {}
+");
         }
 
         [TestMethod]
-        public async Task VerifyObjectBodyCompletionReturnsEmptyAndRequiredPropertiesSnippets()
+        public async Task VerifyObjectBodyCompletionReturnsSnippets()
         {
             string fileWithCursors = @"resource cosmosDbAccount 'Microsoft.DocumentDB/databaseAccounts@2021-03-15' = {
   name: 'name'
   properties: |
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
-
-            completionLists.Count().Should().Be(1);
-
-            var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
-
-            snippetCompletions.Should().SatisfyRespectively(
-                c =>
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists =>
                 {
-                    c.Label.Should().Be("{}");
+                    completionLists.Count().Should().Be(1);
+
+                    var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
+
+                    snippetCompletions.Should().SatisfyRespectively(
+                        c =>
+                        {
+                            c.Label.Should().Be("{}");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("required-properties");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("if-else");
+                        });
                 },
-                c =>
-                {
-                    c.Label.Should().Be("required-properties");
-                });
+                '|');
         }
 
         [TestMethod]
         public async Task VerifyCompletionRequestWithinResourceDeclarationReturnsSnippets()
         {
-            string fileWithCursors = @"resource automationAccount 'Microsoft.Automation/automationAccounts@2019-06-01' = {
+            string fileWithCursors = @"#disable-next-line use-recent-api-versions
+resource automationAccount 'Microsoft.Automation/automationAccounts@2019-06-01' = {
   name: 'name'
   location: resourceGroup().location
   |
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists =>
+                {
+                    completionLists.Count().Should().Be(1);
 
-            completionLists.Count().Should().Be(1);
+                    var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
 
-            var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
-
-            snippetCompletions.Should().SatisfyRespectively(
-                x =>
-                {
-                    x.Label.Should().Be("resource-with-defaults");
+                    snippetCompletions.Should().SatisfyRespectively(
+                        x =>
+                        {
+                            x.Label.Should().Be("resource-with-defaults");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("resource-without-defaults");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-cert");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-cred");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-job-schedule");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-module");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-runbook");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-schedule");
+                        },
+                        x =>
+                        {
+                            x.Label.Should().Be("res-automation-variable");
+                        });
                 },
-                x =>
-                {
-                    x.Label.Should().Be("resource-without-defaults");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-cert");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-cred");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-job-schedule");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-runbook");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-schedule");
-                },
-                x =>
-                {
-                    x.Label.Should().Be("res-automation-variable");
-                });
+                '|');
         }
 
         [TestMethod]
@@ -1084,25 +1248,31 @@ module mod2 './|' = {}
     }
   }
 }";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-            var completionLists = await RequestCompletions(client, bicepFile, cursors);
-
-            completionLists.Count().Should().Be(1);
-
-            var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
-
-            snippetCompletions.Should().SatisfyRespectively(
-                c =>
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists =>
                 {
-                    c.Label.Should().Be("{}");
+                    completionLists.Count().Should().Be(1);
+
+                    var snippetCompletions = completionLists.First()!.Items.Where(x => x.Kind == CompletionItemKind.Snippet);
+
+                    snippetCompletions.Should().SatisfyRespectively(
+                        c =>
+                        {
+                            c.Label.Should().Be("{}");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("required-properties");
+                        },
+                        c =>
+                        {
+                            c.Label.Should().Be("if-else");
+                        });
                 },
-                c =>
-                {
-                    c.Label.Should().Be("required-properties");
-                });
+                '|');
         }
 
         [TestMethod]
@@ -1110,40 +1280,208 @@ module mod2 './|' = {}
         {
             var fileWithCursors = @"
 |
-import ns1 |
-import ns2 f|
-import ns3 f|r
-import ns4 from|
-import ns5 from |
-import ns6 from a|
-import ns7 from s|y
-import ns8 from sys|
+import 'ns1@1.0.0' |
+import 'ns2@1.0.0' a|
+import 'ns3@1.0.0' as|
+import |
+import a|
 ";
-            var features = BicepTestConstants.CreateFeaturesProvider(TestContext, importsEnabled: true);
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions => completions.Should().SatisfyRespectively(
-                c => c!.Select(x => x.Label).Should().Contain("import"),
-                c => c!.Select(x => x.Label).Should().Equal("from"),
-                c => c!.Select(x => x.Label).Should().Equal("from"),
-                c => c!.Select(x => x.Label).Should().Equal("from"),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().Equal("az", "sys"),
-                c => c!.Select(x => x.Label).Should().Equal("az", "sys"),
-                c => c!.Select(x => x.Label).Should().Equal("az", "sys"),
-                c => c!.Select(x => x.Label).Should().Equal("az", "sys")
-            ), features);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithExtensibilityEnabled, fileWithCursors,
+                completions => completions.Should().SatisfyRespectively(
+                    c => c!.Select(x => x.Label).Should().Contain("import"),
+                    c => c!.Select(x => x.Label).Should().Equal("with", "as"),
+                    c => c!.Select(x => x.Label).Should().Equal("with", "as"),
+                    c => c!.Select(x => x.Label).Should().BeEmpty(),
+                    c => c!.Select(x => x.Label).Should().Equal("'az@1.0.0'", "'kubernetes@1.0.0'", "'sys@1.0.0'"),
+                    c => c!.Select(x => x.Label).Should().Equal("'az@1.0.0'", "'kubernetes@1.0.0'", "'sys@1.0.0'")
+                ),
+                '|');
 
-            features = BicepTestConstants.CreateFeaturesProvider(TestContext, importsEnabled: false);
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions => completions.Should().SatisfyRespectively(
-                c => c!.Select(x => x.Label).Should().NotContain("import"),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty(),
-                c => c!.Select(x => x.Label).Should().BeEmpty()
-            ), features);
+            await RunCompletionScenarioTest(this.TestContext, ServerWithBuiltInTypes, fileWithCursors,
+                completions => completions.Should().SatisfyRespectively(
+                    c => c!.Select(x => x.Label).Should().NotContain("import"),
+                    c => c!.Select(x => x.Label).Should().BeEmpty(),
+                    c => c!.Select(x => x.Label).Should().BeEmpty(),
+                    c => c!.Select(x => x.Label).Should().BeEmpty(),
+                    c => c!.Select(x => x.Label).Should().BeEmpty(),
+                    c => c!.Select(x => x.Label).Should().BeEmpty()
+                ),
+                '|');
+        }
+
+        [TestMethod]
+        public async Task Import_configuration_completions_work()
+        {
+            {
+                var fileWithCursors = @"
+import 'kubernetes@1.0.0' with | as k8s
+";
+
+                var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+                var file = await new ServerRequestHelper(TestContext, ServerWithExtensibilityEnabled).OpenFile(text);
+
+                var completions = await file.RequestCompletion(cursor);
+                completions.Should().Contain(x => x.Label == "{}");
+                completions.Should().Contain(x => x.Label == "required-properties");
+
+                var updatedFile = file.ApplyCompletion(completions, "required-properties");
+                updatedFile.Should().HaveSourceText(@"
+import 'kubernetes@1.0.0' with {
+  kubeConfig: $1
+  namespace: $2
+}| as k8s
+");
+            }
+
+            {
+                var fileWithCursors = @"
+import 'kubernetes@1.0.0' with {
+  |
+}
+";
+
+                var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+                var file = await new ServerRequestHelper(TestContext, ServerWithExtensibilityEnabled).OpenFile(text);
+
+                var completions = await file.RequestCompletion(cursor);
+                completions.Should().Contain(x => x.Label == "namespace");
+                completions.Should().Contain(x => x.Label == "kubeConfig");
+
+                var updatedFile = file.ApplyCompletion(completions, "kubeConfig");
+                updatedFile.Should().HaveSourceText(@"
+import 'kubernetes@1.0.0' with {
+  kubeConfig:|
+}
+");
+            }
+        }
+
+        [TestMethod]
+        public async Task TypeCompletionsIncludeAmbientTypes()
+        {
+            var fileWithCursors = @"
+type a = ǂ
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "string");
+            completions.Should().Contain(x => x.Label == "int");
+            completions.Should().Contain(x => x.Label == "bool");
+            completions.Should().Contain(x => x.Label == "object");
+            completions.Should().Contain(x => x.Label == "array");
+        }
+
+        [TestMethod]
+        public async Task TypeCompletionsIncludeUserDefinedTypes()
+        {
+            var fileWithCursors = @"
+type a = ǂ
+type b = string
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "b");
+        }
+
+        [TestMethod]
+        public async Task UnionTypeMembersShouldReceiveTypeCompletions()
+        {
+            var fileWithCursors = @"
+type a = 'fizz'|'buzz'|ǂ
+type b = 'pop'
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "b");
+            completions.Should().NotContain(x => x.Label == "a");
+        }
+
+        [TestMethod]
+        public async Task UnionTypeMembersWithSeparationShouldReceiveTypeCompletions()
+        {
+            var fileWithCursors = @"
+type a = 'fizz' | 'buzz' | ǂ
+type b = 'pop'
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "b");
+        }
+
+        [TestMethod]
+        public async Task UnionTypeMemberCompletionsShouldNotIncludeNonLiteralTypes()
+        {
+            var fileWithCursors = @"
+type a = 'fizz'|'buzz'|ǂ
+type b = 'pop'
+type c = string[]
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "b");
+            completions.Should().NotContain(x => x.Label == "c");
+            completions.Should().NotContain(x => x.Label == "string");
+            completions.Should().NotContain(x => x.Label == "int");
+            completions.Should().NotContain(x => x.Label == "bool");
+            completions.Should().NotContain(x => x.Label == "object");
+            completions.Should().NotContain(x => x.Label == "array");
+        }
+
+        [TestMethod]
+        public async Task TypeCompletionsShouldNotIncludeCyclicReferences()
+        {
+            var fileWithCursors = @"
+type a = ǂ
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().NotContain(x => x.Label == "a");
+        }
+
+        [TestMethod]
+        public async Task UnionTypeMemberCompletionsShouldNotIncludeCyclicReferences()
+        {
+            var fileWithCursors = @"
+type a = 'fizz'|'buzz'|ǂ
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().NotContain(x => x.Label == "a");
+        }
+
+        [TestMethod]
+        public async Task ObjectTypePropertyCompletionsShouldNotIncludeCyclicReferences()
+        {
+            var fileWithCursors = @"
+type a = {
+    requiredAndRecursive: ǂ
+}
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().NotContain(x => x.Label == "a");
+        }
+
+        [TestMethod]
+        public async Task OptionalObjectTypePropertyCompletionsShouldIncludeRecursiveReferences()
+        {
+            var fileWithCursors = @"
+type a = {
+    optionalAndRecursive?: ǂ
+}
+";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, 'ǂ');
+            var file = await new ServerRequestHelper(TestContext, ServerWithTypesEnabled).OpenFile(text);
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "a");
         }
 
         [TestMethod]
@@ -1155,29 +1493,27 @@ module a '|' = {
 }
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            Uri mainUri = new Uri("file:///main.bicep");
-            var fileResolver = new InMemoryFileResolver(new Dictionary<Uri, string>
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            Uri mainUri = InMemoryFileResolver.GetFileUri("/dir/main.bicep");
+            var files = new Dictionary<Uri, string>
             {
-                [new Uri("file:///folder with space/mod with space.bicep")] = @"param foo string",
-                [new Uri("file:///percentage%file.bicep")] = @"param foo string",
-                [new Uri("file:///already%20escaped.bicep")] = @"param foo string",
-                [mainUri] = file
-            });
+                [InMemoryFileResolver.GetFileUri("/dir/folder with space/mod with space.bicep")] = @"param foo string",
+                [InMemoryFileResolver.GetFileUri("/dir/percentage%file.bicep")] = @"param foo string",
+                [InMemoryFileResolver.GetFileUri("/dir/already%20escaped.bicep")] = @"param foo string",
+                [mainUri] = text
+            };
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, file);
-            var creationOptions = new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create(), FileResolver: fileResolver);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: creationOptions);
-            var client = helper.Client;
-            var completions = await RequestCompletions(client, bicepFile, cursors);
+            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, text);
+            using var helper = await LanguageServerHelper.StartServerWithText(this.TestContext, files, bicepFile.FileUri, services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
+
+            var file = new FileRequestHelper(helper.Client, bicepFile);
+            var completions = await file.RequestCompletion(cursor);
 
             completions.Should().SatisfyRespectively(
-                y => y.Should().SatisfyRespectively(
-                    x => x.Label.Should().Be("mod with space.bicep"),
-                    x => x.Label.Should().Be("percentage%file.bicep"),
-                    x => x.Label.Should().Be("already escaped.bicep")
-                )
-            );
+                x => x.Label.Should().Be("percentage%file.bicep"),
+                x => x.Label.Should().Be("already%20escaped.bicep"),
+                x => x.Label.Should().Be("folder with space/"),
+                x => x.Label.Should().Be("../"));
         }
 
         [TestMethod]
@@ -1203,23 +1539,23 @@ module m 'mod.bicep' = {
 var modOut = m.outputs.inputTi|
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(mainContent);
+            var (text, cursors) = ParserHelper.GetFileWithCursors(mainContent, '|');
             Uri mainUri = new Uri("file:///main.bicep");
-            var fileResolver = new InMemoryFileResolver(new Dictionary<Uri, string>
+            var files = new Dictionary<Uri, string>
             {
                 [new Uri("file:///mod.bicep")] = moduleContent,
-                [mainUri] = file
-            });
+                [mainUri] = text
+            };
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, file);
-            var creationOptions = new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create(), FileResolver: fileResolver);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(
+            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, text);
+            using var helper = await LanguageServerHelper.StartServerWithText(
                 this.TestContext,
-                file,
+                files,
                 bicepFile.FileUri,
-                null,
-                creationOptions);
-            var completions = await RequestCompletions(helper.Client, bicepFile, cursors);
+                services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
+
+            var file = new FileRequestHelper(helper.Client, bicepFile);
+            var completions = await file.RequestCompletions(cursors);
 
             completions.Should().SatisfyRespectively(
                 y => y.Should().SatisfyRespectively(
@@ -1236,10 +1572,15 @@ var modOut = m.outputs.inputTi|
 resource abc 'Test.Rp/basicTests@|'
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    c => c.Should().SatisfyRespectively(
-                        x => x.Label.Should().Be("2020-01-01"))));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        c => c.Should().SatisfyRespectively(
+                            x => x.Label.Should().Be("2020-01-01"))),
+                '|');
         }
 
         [TestMethod]
@@ -1249,10 +1590,15 @@ resource abc 'Test.Rp/basicTests@|'
 resource abc 'Test.Rp/basic|'
 ";
 
-            await RunCompletionScenarioTest(this.TestContext, fileWithCursors, completions =>
-                completions.Should().SatisfyRespectively(
-                    c => c.Should().Contain(
-                        x => x.Label == "'Test.Rp/basicTests'")));
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        c => c.Should().Contain(
+                            x => x.Label == "'Test.Rp/basicTests'")),
+                '|');
         }
 
         [TestMethod]
@@ -1266,15 +1612,14 @@ resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
 var outTest = abc.|
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "listNoInput");
             completions.Should().Contain(x => x.Label == "listWithInput");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "listWithInput"));
+            var updatedFile = file.ApplyCompletion(completions, "listWithInput");
             updatedFile.Should().HaveSourceText(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
@@ -1295,14 +1640,13 @@ resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
 var outTest = abc.listWithInput(|)
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "'2020-01-01'");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "'2020-01-01'"));
+            var updatedFile = file.ApplyCompletion(completions, "'2020-01-01'");
             updatedFile.Should().HaveSourceText(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
@@ -1323,14 +1667,13 @@ resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
 var outTest = abc.listWithInput('2020-01-01', |)
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "required-properties");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "required-properties"), "foo");
+            var updatedFile = file.ApplyCompletion(completions, "required-properties", "foo");
             updatedFile.Should().HaveSourceText(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
@@ -1356,14 +1699,13 @@ var outTest = abc.listWithInput('2020-01-01', {
 })
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "optionalVal");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "optionalVal"));
+            var updatedFile = file.ApplyCompletion(completions, "optionalVal");
             updatedFile.Should().HaveSourceText(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
@@ -1376,10 +1718,8 @@ var outTest = abc.listWithInput('2020-01-01', {
 ");
         }
 
-        [TestMethod]
-        public async Task List_functions_accepting_inputs_permit_object_value_completions()
-        {
-            var fileWithCursors = @"
+        [DataTestMethod]
+        [DataRow(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
 }
@@ -1388,18 +1728,7 @@ var outTest = abc.listWithInput('2020-01-01', {
   withInputInputVal: 'hello'
   optionalLiteralVal: |
 })
-";
-
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
-            completions.Should().Contain(x => x.Label == "'either'");
-            completions.Should().Contain(x => x.Label == "'or'");
-
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "'either'"));
-            updatedFile.Should().HaveSourceText(@"
+", @"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
 }
@@ -1408,7 +1737,94 @@ var outTest = abc.listWithInput('2020-01-01', {
   withInputInputVal: 'hello'
   optionalLiteralVal: 'either'|
 })
-");
+")]
+        [DataRow(@"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: (|)
+})
+", @"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: ('either'|)
+})
+")]
+        [DataRow(@"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? | : 'or'
+})
+", @"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? 'either'| : 'or'
+})
+")]
+        [DataRow(@"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? 'or' : |
+})
+", @"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? 'or' : 'either'|
+})
+")]
+        [DataRow(@"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? 'or' : (true ? |)
+})
+", @"
+resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
+  name: 'abc'
+}
+
+var outTest = abc.listWithInput('2020-01-01', {
+  withInputInputVal: 'hello'
+  optionalLiteralVal: true ? 'or' : (true ? 'either'|)
+})
+")]
+        public async Task List_functions_accepting_inputs_permit_object_value_completions(string fileWithCursors, string updatedFileWithCursors)
+        {
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
+            completions.Should().Contain(x => x.Label == "'either'");
+            completions.Should().Contain(x => x.Label == "'or'");
+
+            var updatedFile = file.ApplyCompletion(completions, "'either'");
+            updatedFile.Should().HaveSourceText(updatedFileWithCursors);
         }
 
         [TestMethod]
@@ -1421,15 +1837,13 @@ resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
 
 var outTest = abc.listWithInput().|
 ";
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create()));
-            var client = helper.Client;
-            var completions = await RequestCompletion(client, bicepFile, cursors.Single());
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "withInputOutputVal");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "withInputOutputVal"));
+            var updatedFile = file.ApplyCompletion(completions, "withInputOutputVal");
             updatedFile.Should().HaveSourceText(@"
 resource abc 'Test.Rp/listFuncTests@2020-01-01' existing = {
   name: 'abc'
@@ -1455,20 +1869,21 @@ var testE = stg.listAccountSas('2021-06-01', |)
 var testF = stg.listAccountSas('2021-06-01', {}).|
 ";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions());
-            var client = helper.Client;
-
-            var completions = await RequestCompletions(client, bicepFile, cursors);
-            completions.Should().SatisfyRespectively(
-                c => c!.Select(x => x.Label).Should().Contain("listKeys", "listAccountSas", "listServiceSas"),
-                c => c!.Select(x => x.Label).Should().Contain("keys"),
-                c => c!.Select(x => x.Label).Should().Contain("creationTime", "value", "permissions", "keyName"),
-                c => c!.Select(x => x.Label).Should().Contain("'2021-06-01'"),
-                c => c!.Select(x => x.Label).Should().Contain("required-properties"),
-                c => c!.Select(x => x.Label).Should().Contain("accountSasToken")
-            );
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                DefaultServer,
+                fileWithCursors,
+                completions =>
+                    completions.Should().SatisfyRespectively(
+                        c => c!.Select(x => x.Label).Should().Contain("listKeys", "listAccountSas", "listServiceSas"),
+                        c => c!.Select(x => x.Label).Should().Contain("keys"),
+                        c => c!.Select(x => x.Label).Should().Contain("creationTime", "value", "permissions", "keyName"),
+                        c => c!.Select(x => x.Label).Should().Contain("'2021-06-01'"),
+                        c => c!.Select(x => x.Label).Should().Contain("required-properties"),
+                        c => c!.Select(x => x.Label).Should().Contain("accountSasToken")
+                    ),
+                '|'
+);
         }
 
         [TestMethod]
@@ -1476,71 +1891,131 @@ var testF = stg.listAccountSas('2021-06-01', {}).|
         {
             var fileWithCursors = @"#|
 param storageAccount string = 'testAccount";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword));
+            var completions = await file.RequestCompletion(cursor);
+
+            var updatedFile = file.ApplyCompletion(completions, LanguageConstants.DisableNextLineDiagnosticsKeyword);
             updatedFile.Should().HaveSourceText(@"#disable-next-line|
 param storageAccount string = 'testAccount");
+        }
+
+        [TestMethod]
+        public async Task Lambda_function_completions_suggest_local_variables()
+        {
+            var fileWithCursors = @"
+var foo = map([123], i => |)
+var bar = map([123], i => {
+  key: |
+})
+var sorted = sort(['abc'], (x, y) => |)
+var sorted2 = sort(['abc'], (x, y) => x < |)
+";
+
+            var (text, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletions(cursors);
+
+            completions.Should().SatisfyRespectively(
+                c => c.Should().Contain(x => x.Label == "i"),
+                c => c.Should().Contain(x => x.Label == "i"),
+                c => c.Should().Contain(x => x.Label == "x")
+                    .And.Contain(x => x.Label == "y"),
+                c => c.Should().Contain(x => x.Label == "x")
+                    .And.Contain(x => x.Label == "y"));
+        }
+
+        [TestMethod]
+        public async Task List_comprehension_functions_return_lambda_snippets_single_arg()
+        {
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(@"
+var foo = map([123], |)
+",
+                '|');
+
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
+            var updatedFile = file.ApplyCompletion(completions, "arg => ...", "foo");
+            updatedFile.Should().HaveSourceText(@"
+var foo = map([123], foo => |)
+");
+        }
+
+        [TestMethod]
+        public async Task List_comprehension_functions_return_lambda_snippets_multiple_args()
+        {
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(@"
+var foo = sort([123], |)
+",
+                '|');
+
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
+
+            var completions = await file.RequestCompletion(cursor);
+            var updatedFile = file.ApplyCompletion(completions, "(arg1, arg2) => ...", "foo", "bar");
+            updatedFile.Should().HaveSourceText(@"
+var foo = sort([123], (foo, bar) => |)
+");
         }
 
         [TestMethod]
         public async Task VerifyCompletionrequestAfterPoundSignWithinComment_ShouldDoNothing()
         {
             var fileWithCursors = @"// This is a comment #|";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
         public async Task VerifyCompletionRequestAfterPoundSign_WithTextBeforePoundSign_ShouldDoNothing()
         {
             var fileWithCursors = @"var terminatedWithDirective = 'foo' #|";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
         public async Task VerifyCompletionRequestAfterPoundSign_WithCommentBeforePoundSign_ShouldDoNothing()
         {
             var fileWithCursors = @"/* test */#|";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
         public async Task VerifyCompletionRequestAfterPoundSign_WithWhiteSpaceAndCommentBeforePoundSign_ShouldDoNothing()
         {
             var fileWithCursors = @"   /* test */  #|";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
@@ -1550,26 +2025,23 @@ param storageAccount string = 'testAccount");
 param storageAccount1 string = 'testAccount'
     #|
 param storageAccount2 string = 'testAccount'";
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
+            var (text, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
 
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors[0]);
-
+            var completions = await file.RequestCompletion(cursors[0]);
             completions.Should().Contain(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword);
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword));
+            var updatedFile = file.ApplyCompletion(completions, LanguageConstants.DisableNextLineDiagnosticsKeyword);
             updatedFile.Should().HaveSourceText(@"    #disable-next-line|
 param storageAccount1 string = 'testAccount'
     #
 param storageAccount2 string = 'testAccount'");
 
-            completions = await RequestCompletion(helper.Client, bicepFile, cursors[1]);
-
+            completions = await file.RequestCompletion(cursors[1]);
             completions.Should().Contain(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword);
 
-            updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword));
+            updatedFile = file.ApplyCompletion(completions, LanguageConstants.DisableNextLineDiagnosticsKeyword);
             updatedFile.Should().HaveSourceText(@"    #
 param storageAccount1 string = 'testAccount'
     #disable-next-line|
@@ -1596,16 +2068,13 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword);
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == LanguageConstants.DisableNextLineDiagnosticsKeyword));
+            var updatedFile = file.ApplyCompletion(completions, LanguageConstants.DisableNextLineDiagnosticsKeyword);
             updatedFile.Should().HaveSourceText(@"var vmProperties = {
   diagnosticsProfile: {
     bootDiagnostics: {
@@ -1646,16 +2115,13 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithNamespaceProvider).OpenFile(text);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-
-            var completions = await RequestCompletion(client, bicepFile, cursors[0]);
+            var completions = await file.RequestCompletion(cursors[0]);
             completions.Should().Contain(x => x.Label == "no-unused-params");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "no-unused-params"));
+            var updatedFile = file.ApplyCompletion(completions, "no-unused-params");
             updatedFile.Should().HaveSourceText(@"#disable-next-line no-unused-params|
 param storageAccount string = 'testAccount'
 var vmProperties = {
@@ -1671,16 +2137,16 @@ var vmProperties = {
 resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   name: 'vm'
   location: 'West US'
-#disable-next-line 
+#disable-next-line "/* <- preserve trailing space */+@"
   properties: vmProperties
 }");
 
-            completions = await RequestCompletion(client, bicepFile, cursors[1]);
+            completions = await file.RequestCompletion(cursors[1]);
             completions.Should().Contain(x => x.Label == "BCP036");
             completions.Should().Contain(x => x.Label == "BCP037");
 
-            updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "BCP036"));
-            updatedFile.Should().HaveSourceText(@"#disable-next-line 
+            updatedFile = file.ApplyCompletion(completions, "BCP036");
+            updatedFile.Should().HaveSourceText(@"#disable-next-line "/* <- preserve trailing space */+@"
 param storageAccount string = 'testAccount'
 var vmProperties = {
   diagnosticsProfile: {
@@ -1699,8 +2165,8 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }");
 
-            updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "BCP037"));
-            updatedFile.Should().HaveSourceText(@"#disable-next-line 
+            updatedFile = file.ApplyCompletion(completions, "BCP037");
+            updatedFile.Should().HaveSourceText(@"#disable-next-line "/* <- preserve trailing space */+@"
 param storageAccount string = 'testAccount'
 var vmProperties = {
   diagnosticsProfile: {
@@ -1740,16 +2206,13 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithNamespaceProvider).OpenFile(text);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "BCP037");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "BCP037"));
+            var updatedFile = file.ApplyCompletion(completions, "BCP037");
             updatedFile.Should().HaveSourceText(@"var vmProperties = {
   diagnosticsProfile: {
     bootDiagnostics: {
@@ -1775,22 +2238,19 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
 var foo = concat('abc'/*
   */, 'asd')";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithNamespaceProvider).OpenFile(text);
 
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().Contain(x => x.Label == "no-unused-vars");
             completions.Should().Contain(x => x.Label == "prefer-interpolation");
 
-            var updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "no-unused-vars"));
+            var updatedFile = file.ApplyCompletion(completions, "no-unused-vars");
             updatedFile.Should().HaveSourceText(@"#disable-next-line no-unused-vars|
 var foo = concat('abc'/*
   */, 'asd')");
 
-            updatedFile = ApplyCompletion(bicepFile, completions.Single(x => x.Label == "prefer-interpolation"));
+            updatedFile = file.ApplyCompletion(completions, "prefer-interpolation");
             updatedFile.Should().HaveSourceText(@"#disable-next-line prefer-interpolation|
 var foo = concat('abc'/*
   */, 'asd')");
@@ -1816,14 +2276,13 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
@@ -1846,14 +2305,13 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
   properties: vmProperties
 }";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-
-            var completions = await RequestCompletion(helper.Client, bicepFile, cursors.Single());
-
-            completions.Should().BeEmpty();
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithNamespaceProvider,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions.Should().BeEmpty()),
+                '|');
         }
 
         [TestMethod]
@@ -1862,48 +2320,40 @@ resource vm 'Microsoft.Compute/virtualMachines@2020-12-01' = {
             string fileWithCursors = @"#disable-next-line |
 resource test";
 
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, ServerWithBuiltInTypes).OpenFile(text);
 
-            var bicepFilePath = FileHelper.SaveResultFile(TestContext, "main.bicep", file);
-            var documentUri = DocumentUri.FromFileSystemPath(bicepFilePath);
-            var uri = documentUri.ToUri();
+            CompilationHelper.Compile(text).ExcludingLinterDiagnostics().Diagnostics.Should().SatisfyRespectively(
+                x => x.Code.Should().Be("BCP226"),
+                x => x.Code.Should().Be("BCP068"),
+                x => x.Code.Should().Be("BCP029"));
 
-            var fileSystemDict = new Dictionary<Uri, string>();
-            fileSystemDict[uri] = file;
-
-            var compilation = new Compilation(BicepTestConstants.NamespaceProvider, SourceFileGroupingFactory.CreateForFiles(fileSystemDict, uri, BicepTestConstants.FileResolver, BicepTestConstants.BuiltInConfiguration), BicepTestConstants.BuiltInConfiguration);
-            var diagnostics = compilation.GetEntrypointSemanticModel().GetAllDiagnostics();
-
-            diagnostics.Should().SatisfyRespectively(
-                x =>
-                {
-                    x.Code.Should().Be("BCP226");
-                },
-                x =>
-                {
-                    x.Code.Should().Be("BCP068");
-                },
-                x =>
-                {
-                    x.Code.Should().Be("BCP029");
-                });
-
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(this.TestContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: NamespaceProvider));
-            var client = helper.Client;
-
-            var completions = await RequestCompletion(client, bicepFile, cursors[0]);
+            var completions = await file.RequestCompletion(cursor);
             completions.Should().BeEmpty();
         }
 
-        private string ApplyCompletion(CompletionItem completionItem, BicepFile bicepFile)
+        [TestMethod]
+        public async Task Descriptions_for_function_completions()
         {
-            var start = PositionHelper.GetOffset(bicepFile.LineStarts, completionItem.TextEdit!.TextEdit!.Range.Start);
-            var end = PositionHelper.GetOffset(bicepFile.LineStarts, completionItem.TextEdit!.TextEdit!.Range.End);
-            var textToInsert = completionItem.TextEdit!.TextEdit!.NewText;
+            var fileWithCursors = @"
+var foo = resourceI|
+";
 
-            var originalFile = bicepFile.ProgramSyntax.ToTextPreserveFormatting();
-            return originalFile.Substring(0, start) + textToInsert + originalFile.Substring(end);
+            await RunCompletionScenarioTest(
+                this.TestContext,
+                ServerWithBuiltInTypes,
+                fileWithCursors,
+                completionLists => completionLists.Should().SatisfyRespectively(
+                    completions => completions!.Where(x => x.Label == "resourceId").First().Documentation!.MarkupContent!.Value.Should().EqualIgnoringNewlines(@"```bicep
+resourceId(resourceType: string, ... : string): string
+resourceId(subscriptionId: string, resourceType: string, ... : string): string
+resourceId(resourceGroupName: string, resourceType: string, ... : string): string
+resourceId(subscriptionId: string, resourceGroupName: string, resourceType: string, ... : string): string
+
+```
+Returns the unique identifier of a resource. You use this function when the resource name is ambiguous or not provisioned within the same template. The format of the returned identifier varies based on whether the deployment happens at the scope of a resource group, subscription, management group, or tenant.
+")),
+                '|');
         }
 
         private static void AssertAllCompletionsNonEmpty(IEnumerable<CompletionList?> completionLists)
@@ -1968,13 +2418,19 @@ resource test";
 
         private static string GetGlobalCompletionSetPath(string setName) => Path.Combine("src", "Bicep.Core.Samples", "Files", DataSet.TestCompletionsDirectory, GetFullSetName(setName));
 
-        private static async Task RunCompletionScenarioTest(TestContext testContext, string fileWithCursors, Action<IEnumerable<CompletionList?>> assertAction, IFeatureProvider? featureProvider = null)
+        private static async Task<CompletionList> RunSingleCompletionScenarioTest(TestContext testContext, SharedLanguageHelperManager server, string text, int offset)
         {
-            var (file, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors);
-            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///main.bicep"), file);
-            using var helper = await LanguageServerHelper.StartServerWithTextAsync(testContext, file, bicepFile.FileUri, creationOptions: new LanguageServer.Server.CreationOptions(NamespaceProvider: BuiltInTestTypes.Create(), Features: featureProvider));
-            var client = helper.Client;
-            var completions = await RequestCompletions(client, bicepFile, cursors);
+            var file = await new ServerRequestHelper(testContext, server).OpenFile(text);
+
+            return await file.RequestCompletion(offset);
+        }
+
+        private static async Task RunCompletionScenarioTest(TestContext testContext, SharedLanguageHelperManager server, string fileWithCursors, Action<IEnumerable<CompletionList>> assertAction, char cursor)
+        {
+            var (fileText, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, cursor);
+            var file = await new ServerRequestHelper(testContext, server).OpenFile(fileText);
+
+            var completions = await file.RequestCompletions(cursors);
 
             assertAction(completions);
         }
@@ -2098,61 +2554,181 @@ resource test";
             DataSet
         }
 
-        private static async Task<IEnumerable<CompletionList?>> RequestCompletions(ILanguageClient client, BicepFile bicepFile, IEnumerable<int> cursors)
+
+        [DataTestMethod]
+        [DataRow("loadTextContent")]
+        [DataRow("loadFileAsBase64")]
+        [DataRow("loadJsonContent", true)]
+        public async Task LoadFunctionsPathArgument_returnsFilesInCompletions(string functionName, bool jsonOnTop = false)
         {
-            var completions = new List<CompletionList?>();
-            foreach (var cursor in cursors)
+            var mainUri = InMemoryFileResolver.GetFileUri("/path/to/main.bicep");
+
+            var (mainFileText, cursor) = ParserHelper.GetFileWithSingleCursor(@"
+var file = " + functionName + @"('|')
+",
+                '|');
+            var mainFile = SourceFileFactory.CreateBicepFile(mainUri, mainFileText);
+            var schema = "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#";
+
+            var fileTextsByUri = new Dictionary<Uri, string>
             {
-                var completionList = await RequestCompletion(client, bicepFile, cursor);
+                [mainUri] = mainFileText,
+                [InMemoryFileResolver.GetFileUri("/path/to/template1.arm")] = "",
+                [InMemoryFileResolver.GetFileUri("/path/to/template2.json")] = @$"{{ ""schema"": ""{schema}"" }}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template3.jsonc")] = @"{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template4.json")] = new string('x', 2000 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/template5.json")] = new string('x', 2002 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/json1.json")] = "{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/json2.json")] = @"[{ ""name"": ""value"" }]",
+                [InMemoryFileResolver.GetFileUri("/path/to/module1.txt")] = "param foo string",
+                [InMemoryFileResolver.GetFileUri("/path/to/module2.bicep")] = "param bar bool",
+                [InMemoryFileResolver.GetFileUri("/path/to/module3.bicep")] = "",
+            };
 
-                completions.Add(completionList);
+            using var helper = await LanguageServerHelper.StartServerWithText(
+                TestContext,
+                fileTextsByUri,
+                mainUri,
+                services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
+
+            var file = new FileRequestHelper(helper.Client, mainFile);
+
+            var completions = await file.RequestCompletion(cursor);
+
+            var completionItems = completions.Where(x => x.Kind == CompletionItemKind.File).OrderBy(x => x.SortText);
+            if (jsonOnTop)
+            {
+                completionItems.Should().SatisfyRespectively(
+                    x => x.Label.Should().Be("json1.json"),
+                    x => x.Label.Should().Be("json2.json"),
+                    x => x.Label.Should().Be("template2.json"),
+                    x => x.Label.Should().Be("template3.jsonc"),
+                    x => x.Label.Should().Be("template4.json"),
+                    x => x.Label.Should().Be("template5.json"),
+                    x => x.Label.Should().Be("module1.txt"),
+                    x => x.Label.Should().Be("module2.bicep"),
+                    x => x.Label.Should().Be("module3.bicep"),
+                    x => x.Label.Should().Be("template1.arm")
+                );
             }
-
-            return completions;
+            else
+            {
+                completionItems.Should().SatisfyRespectively(
+                    x => x.Label.Should().Be("json1.json"),
+                    x => x.Label.Should().Be("json2.json"),
+                    x => x.Label.Should().Be("module1.txt"),
+                    x => x.Label.Should().Be("module2.bicep"),
+                    x => x.Label.Should().Be("module3.bicep"),
+                    x => x.Label.Should().Be("template1.arm"),
+                    x => x.Label.Should().Be("template2.json"),
+                    x => x.Label.Should().Be("template3.jsonc"),
+                    x => x.Label.Should().Be("template4.json"),
+                    x => x.Label.Should().Be("template5.json")
+                    );
+            }
         }
 
-        private static async Task<CompletionList> RequestCompletion(ILanguageClient client, BicepFile bicepFile, int cursor)
+        [DataTestMethod]
+        [DataRow("loadTextContent")]
+        [DataRow("loadFileAsBase64")]
+        [DataRow("loadJsonContent", true)]
+        public async Task LoadFunctionsPathArgument_returnsSymbolsAndFilePathsInCompletions(string functionName, bool jsonOnTop = false)
         {
-            return await client.RequestCompletion(new CompletionParams
+            var mainUri = InMemoryFileResolver.GetFileUri("/path/to/main.bicep");
+
+            var (mainFileText, cursor) = ParserHelper.GetFileWithSingleCursor(@"
+var template = 'template1.json'
+var file = " + functionName + @"(templ|)
+",
+                '|');
+            var mainFile = SourceFileFactory.CreateBicepFile(mainUri, mainFileText);
+            var schema = "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#";
+
+            var fileTextsByUri = new Dictionary<Uri, string>
             {
-                TextDocument = new TextDocumentIdentifier(bicepFile.FileUri),
-                Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, cursor)
+                [mainUri] = mainFileText,
+                [InMemoryFileResolver.GetFileUri("/path/to/template1.arm")] = "",
+                [InMemoryFileResolver.GetFileUri("/path/to/template2.json")] = @$"{{ ""schema"": ""{schema}"" }}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template3.jsonc")] = @"{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/template4.json")] = new string('x', 2000 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/template5.json")] = new string('x', 2002 - schema.Length) + schema,
+                [InMemoryFileResolver.GetFileUri("/path/to/json1.json")] = "{}",
+                [InMemoryFileResolver.GetFileUri("/path/to/json2.json")] = @"[{ ""name"": ""value"" }]",
+                [InMemoryFileResolver.GetFileUri("/path/to/module1.txt")] = "param foo string",
+                [InMemoryFileResolver.GetFileUri("/path/to/module2.bicep")] = "param bar bool",
+                [InMemoryFileResolver.GetFileUri("/path/to/module3.bicep")] = "",
+            };
+
+            using var helper = await LanguageServerHelper.StartServerWithText(
+                TestContext,
+                fileTextsByUri,
+                mainUri,
+                services => services.WithNamespaceProvider(BuiltInTestTypes.Create()));
+            var file = new FileRequestHelper(helper.Client, mainFile);
+
+            var completions = await file.RequestCompletion(cursor);
+
+            var completionItems = completions.OrderBy(x => x.SortText).Where(x => x.Label.StartsWith("templ"));
+            if (jsonOnTop)
+            {
+                completionItems.Should().SatisfyRespectively(
+                    x => x.Label.Should().Be("template2.json"),
+                    x => x.Label.Should().Be("template3.jsonc"),
+                    x => x.Label.Should().Be("template4.json"),
+                    x => x.Label.Should().Be("template5.json"),
+                    x => x.Label.Should().Be("template"),
+                    x => x.Label.Should().Be("template1.arm")
+                );
+            }
+            else
+            {
+                completionItems.Should().SatisfyRespectively(
+                    x => x.Label.Should().Be("template1.arm"),
+                    x => x.Label.Should().Be("template2.json"),
+                    x => x.Label.Should().Be("template3.jsonc"),
+                    x => x.Label.Should().Be("template4.json"),
+                    x => x.Label.Should().Be("template5.json"),
+                    x => x.Label.Should().Be("template")
+                );
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("module foo |", "../", "module foo '../|'")]
+        [DataRow("module foo |", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo .|", "../", "module foo '../|'")]
+        [DataRow("module foo '.'|", "../", "module foo '../|'")]
+        [DataRow("module foo ./|", "../", "module foo '../|'")]
+        [DataRow("module foo ./|", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo './|'", "other.bicep", "module foo './other.bicep'|")]
+        [DataRow("module foo ../|", "../", "module foo '../|'")]
+        [DataRow("module foo '../'|", "../", "module foo '../../|'")]
+        [DataRow("module foo '../../|'", "path2/", "module foo '../../path2/|'")]
+        [DataRow("module foo '../../../|'", "path2/", "module foo '../../path2/|'")]
+        [DataRow("module foo ot|h", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo |oth", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo oth|", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo 'ot|h'", "other.bicep", "module foo 'other.bicep'|")]
+        [DataRow("module foo '../to2/|'", "main.bicep", "module foo '../to2/main.bicep'|")]
+        public async Task Module_path_completions_are_offered(string fileWithCursors, string expectedLabel, string expectedResult)
+        {
+            var fileUri = InMemoryFileResolver.GetFileUri("/path/to/main.bicep");
+            var fileResolver = new InMemoryFileResolver(new Dictionary<Uri, string> {
+                [InMemoryFileResolver.GetFileUri("/path/to/other.bicep")] = "",
+                [InMemoryFileResolver.GetFileUri("/path/to2/main.bicep")] = "",
+                [InMemoryFileResolver.GetFileUri("/path2/to/main.bicep")] = "",
             });
-        }
 
-        private static BicepFile ApplyCompletion(BicepFile bicepFile, CompletionItem completion, params string[] tabStops)
-        {
-            var start = PositionHelper.GetOffset(bicepFile.LineStarts, completion.TextEdit!.TextEdit!.Range.Start);
-            var end = PositionHelper.GetOffset(bicepFile.LineStarts, completion.TextEdit!.TextEdit!.Range.End);
-            var textToInsert = completion.TextEdit!.TextEdit!.NewText;
+            using var helper = await MultiFileLanguageServerHelper.StartLanguageServer(TestContext, services => services.WithFileResolver(fileResolver));
 
-            // the completion handler returns tabs. convert to double space to simplify printing.
-            textToInsert = textToInsert.Replace("\t", "  ");
+            var (text, cursor) = ParserHelper.GetFileWithSingleCursor(fileWithCursors, '|');
+            var file = await new ServerRequestHelper(TestContext, helper).OpenFile(fileUri, text);
 
-            // always expect this mode for now
-            completion.InsertTextMode.Should().Be(InsertTextMode.AdjustIndentation);
+            var completions = await file.RequestCompletion(cursor);
 
-            switch (completion.InsertTextFormat)
-            {
-                case InsertTextFormat.Snippet:
-                    // replace default tab stop with the custom cursor format we use in this test suite
-                    textToInsert = textToInsert.Replace("$0", "|");
-                    for (var i = 0; i < tabStops.Length; i++)
-                    {
-                        textToInsert = textToInsert.Replace($"${i + 1}", tabStops[i]);
-                    }
-                    break;
-                case InsertTextFormat.PlainText:
-                    textToInsert = textToInsert + "|";
-                    break;
-                default:
-                    throw new InvalidOperationException();
-            }
-
-            var originalFile = bicepFile.ProgramSyntax.ToTextPreserveFormatting();
-            var replaced = originalFile.Substring(0, start) + textToInsert + originalFile.Substring(end);
-
-            return SourceFileFactory.CreateBicepFile(bicepFile.FileUri, replaced);
+            completions.Should().Contain(x => x.Label == expectedLabel, $"\"{fileWithCursors}\" should have completion");
+            var updatedFile = file.ApplyCompletion(completions, expectedLabel);
+            updatedFile.Should().HaveSourceText(expectedResult);
         }
     }
 }

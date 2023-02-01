@@ -1,12 +1,23 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-using System.Text;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Bicep.Core.Configuration;
+using Bicep.Core.Features;
+using Bicep.Core.FileSystem;
+using Bicep.Core.Modules;
+using Bicep.Core.Registry;
 using Bicep.Core.Semantics;
+using Bicep.Core.Semantics.Namespaces;
 using Bicep.Core.Syntax;
+using Bicep.Core.TypeSystem;
 using Bicep.LanguageServer.Providers;
 using Bicep.LanguageServer.Utils;
+using Newtonsoft.Json.Linq;
 using OmniSharp.Extensions.LanguageServer.Protocol.Client.Capabilities;
 using OmniSharp.Extensions.LanguageServer.Protocol.Document;
 using OmniSharp.Extensions.LanguageServer.Protocol.Models;
@@ -15,13 +26,20 @@ namespace Bicep.LanguageServer.Handlers
 {
     public class BicepHoverHandler : HoverHandlerBase
     {
+        private readonly IModuleDispatcher moduleDispatcher;
+        private readonly IModuleRegistryProvider moduleRegistryProvider;
         private readonly ISymbolResolver symbolResolver;
 
         private const int MaxHoverMarkdownCodeBlockLength = 90000;
         //actual limit for hover in VS code is 100,000 characters.
 
-        public BicepHoverHandler(ISymbolResolver symbolResolver)
+        public BicepHoverHandler(
+            IModuleDispatcher moduleDispatcher,
+            IModuleRegistryProvider moduleRegistryProvider,
+            ISymbolResolver symbolResolver)
         {
+            this.moduleDispatcher = moduleDispatcher;
+            this.moduleRegistryProvider = moduleRegistryProvider;
             this.symbolResolver = symbolResolver;
         }
 
@@ -33,7 +51,7 @@ namespace Bicep.LanguageServer.Handlers
                 return Task.FromResult<Hover?>(null);
             }
 
-            var markdown = GetMarkdown(request, result);
+            var markdown = GetMarkdown(request, result, this.moduleDispatcher, this.moduleRegistryProvider);
             if (markdown == null)
             {
                 return Task.FromResult<Hover?>(null);
@@ -41,51 +59,98 @@ namespace Bicep.LanguageServer.Handlers
 
             return Task.FromResult<Hover?>(new Hover
             {
-                Contents = new MarkedStringsOrMarkupContent(new MarkupContent
-                {
-                    Kind = MarkupKind.Markdown,
-                    Value = markdown
-                }),
+                Contents = markdown,
                 Range = PositionHelper.GetNameRange(result.Context.LineStarts, result.Origin)
             });
         }
 
-        private static string? GetMarkdown(HoverParams request, SymbolResolutionResult result)
+        private static string? TryGetDescriptionMarkdown(SymbolResolutionResult result, DeclaredSymbol symbol)
         {
-            // all of the generated markdown includes the language id to avoid VS code rendering 
+            if (symbol.DeclaringSyntax is StatementSyntax statementSyntax &&
+                SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), statementSyntax) is { } description)
+            {
+                return description;
+            }
+
+            return null;
+        }
+
+        private static MarkedStringsOrMarkupContent? GetMarkdown(
+            HoverParams request,
+            SymbolResolutionResult result,
+            IModuleDispatcher moduleDispatcher,
+            IModuleRegistryProvider moduleRegistryProvider)
+        {
+            // all of the generated markdown includes the language id to avoid VS code rendering
             // with multiple borders
             switch (result.Symbol)
             {
                 case ImportedNamespaceSymbol import:
-                    return CodeBlockWithDescription(
-                        $"import {import.Name}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), import.DeclaringImport));
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"import {import.Name}", TryGetDescriptionMarkdown(result, import)));
+
+                case MetadataSymbol metadata:
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"metadata {metadata.Name}: {metadata.Type}", TryGetDescriptionMarkdown(result, metadata)));
+
 
                 case ParameterSymbol parameter:
-                    return CodeBlockWithDescription(
-                        $"param {parameter.Name}: {parameter.Type}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), parameter.DeclaringParameter));
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"param {parameter.Name}: {parameter.Type}", TryGetDescriptionMarkdown(result, parameter)));
+
+                case TypeAliasSymbol declaredType:
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"type {declaredType.Name}: {declaredType.Type}", TryGetDescriptionMarkdown(result, declaredType)));
+
+                case AmbientTypeSymbol ambientType:
+                    return WithMarkdown(CodeBlock($"type {ambientType.Name}: {ambientType.Type}"));
 
                 case VariableSymbol variable:
-                    return CodeBlockWithDescription($"var {variable.Name}: {variable.Type}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), variable.DeclaringVariable));
+                    return WithMarkdown(CodeBlockWithDescription($"var {variable.Name}: {variable.Type}", TryGetDescriptionMarkdown(result, variable)));
 
                 case ResourceSymbol resource:
-                    return CodeBlockWithDescription(
-                        $"resource {resource.Name}\n{resource.Type}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), resource.DeclaringResource));
+                    var docsSuffix = TryGetTypeDocumentationLink(resource) is { } typeDocsLink ? $"[View Type Documentation]({typeDocsLink})" : "";
+                    var description = TryGetDescriptionMarkdown(result, resource);
+
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"resource {resource.Name} {(resource.Type is ResourceType ? $"'{resource.Type}'" : resource.Type)}",
+                        description is { } ? $"{description}\n{docsSuffix}" : docsSuffix));
 
                 case ModuleSymbol module:
                     var filePath = SyntaxHelper.TryGetModulePath(module.DeclaringModule, out _);
+
                     if (filePath != null)
                     {
-                        return CodeBlockWithDescription($"module {module.Name}\n'{filePath}'", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), module.DeclaringModule));
+                        var uri = request.TextDocument.Uri.ToUri();
+                        var registries = moduleRegistryProvider.Registries(uri);
+
+                        if (registries != null &&
+                            registries.Any() &&
+                            moduleDispatcher.TryGetModuleReference(module.DeclaringModule, uri, out var moduleReference, out _) &&
+                            moduleReference is not null)
+                        {
+                            foreach (var registry in registries)
+                            {
+                                if (registry.Scheme == moduleReference.Scheme &&
+                                    registry.GetDocumentationUri(moduleReference) is string documentationUri &&
+                                    !string.IsNullOrWhiteSpace(documentationUri))
+                                {
+                                    return WithMarkdown(CodeBlockWithDescription($"module {module.Name} '{filePath}'", $"[View Type Documentation]({Uri.UnescapeDataString(documentationUri)})"));
+                                }
+                            }
+                        }
+
+                        return WithMarkdown(CodeBlockWithDescription($"module {module.Name} '{filePath}'", TryGetDescriptionMarkdown(result, module)));
                     }
 
-                    return CodeBlockWithDescription($"module {module.Name}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), module.DeclaringModule));
+                    return WithMarkdown(CodeBlockWithDescription($"module {module.Name}", TryGetDescriptionMarkdown(result, module)));
 
                 case OutputSymbol output:
-                    return CodeBlockWithDescription(
-                        $"output {output.Name}: {output.Type}", SemanticModelHelper.TryGetDescription(result.Context.Compilation.GetEntrypointSemanticModel(), output.DeclaringOutput));
+                    return WithMarkdown(CodeBlockWithDescription(
+                        $"output {output.Name}: {output.Type}", TryGetDescriptionMarkdown(result, output)));
 
                 case BuiltInNamespaceSymbol builtInNamespace:
-                    return CodeBlock($"{builtInNamespace.Name} namespace");
+                    return WithMarkdown(CodeBlock($"{builtInNamespace.Name} namespace"));
 
                 case FunctionSymbol function when result.Origin is FunctionCallSyntaxBase functionCall:
                     // it's not possible for a non-function call syntax to resolve to a function symbol
@@ -93,10 +158,10 @@ namespace Bicep.LanguageServer.Handlers
                     return GetFunctionMarkdown(function, functionCall, result.Context.Compilation.GetEntrypointSemanticModel());
 
                 case PropertySymbol property:
-                    return CodeBlockWithDescription($"{property.Name}: {property.Type}", property.Description);
+                    return WithMarkdown(CodeBlockWithDescription($"{property.Name}: {property.Type}", property.Description));
 
                 case LocalVariableSymbol local:
-                    return CodeBlock($"{local.Name}: {local.Type}");
+                    return WithMarkdown(CodeBlock($"{local.Name}: {local.Type}"));
 
                 default:
                     return null;
@@ -113,39 +178,53 @@ namespace Bicep.LanguageServer.Handlers
         // Markdown needs two leading whitespaces before newline to insert a line break
         private static string CodeBlockWithDescription(string content, string? description) => CodeBlock(content) + (description is not null ? $"{description.Replace("\n", "  \n")}\n" : string.Empty);
 
-        private static string GetFunctionMarkdown(FunctionSymbol function, FunctionCallSyntaxBase functionCall, SemanticModel model)
+        private static MarkedStringsOrMarkupContent GetFunctionMarkdown(FunctionSymbol function, FunctionCallSyntaxBase functionCall, SemanticModel model)
         {
-            var buffer = new StringBuilder();
-            buffer.Append($"function ");
-            buffer.Append(function.Name);
-            buffer.Append('(');
-
-            const string argumentSeparator = ", ";
-            foreach (FunctionArgumentSyntax argumentSyntax in functionCall.Arguments)
-            {
-                var argumentType = model.GetTypeInfo(argumentSyntax);
-                buffer.Append(argumentType);
-
-                buffer.Append(argumentSeparator);
-            }
-
-            // remove trailing argument separator (if any)
-            if (functionCall.Arguments.Length > 0)
-            {
-                buffer.Remove(buffer.Length - argumentSeparator.Length, argumentSeparator.Length);
-            }
-
-            buffer.Append("): ");
-            buffer.Append(model.GetTypeInfo(functionCall));
-
             if (model.TypeManager.GetMatchedFunctionOverload(functionCall) is { } matchedOverload)
             {
-                return CodeBlockWithDescription(buffer.ToString(), matchedOverload.Description);
+                return WithMarkdown(GetFunctionOverloadMarkdown(matchedOverload, function.Overloads.Length - 1));
             }
 
-            // TODO fall back to displaying a more generic description if unable to resolve a particular overload, once https://github.com/Azure/bicep/issues/4588 has been implemented.
-            return CodeBlock(buffer.ToString());
+            var potentialMatches =
+                function.Overloads
+                .Select(overload => (overload, matchType:
+                    overload.Match(functionCall.Arguments.Select(model.GetTypeInfo).ToList(), out _, out _)))
+                .Where(t => t.matchType == FunctionMatchResult.Match || t.matchType == FunctionMatchResult.PotentialMatch)
+                .Select(t => t.overload)
+                .ToList();
+
+            // If there are no potential matches, just show all overloads
+            IEnumerable<FunctionOverload> toShow = potentialMatches.Count > 0 ? potentialMatches : function.Overloads;
+
+            return WithMarkdown(toShow.Select(GetFunctionOverloadMarkdown));
         }
+
+        private static string GetFunctionOverloadMarkdown(FunctionOverload overload, int functionOverloadCount)
+            => CodeBlockWithDescription($"function {overload.Name}{overload.TypeSignature}", overload.Description);
+
+        private static string? TryGetTypeDocumentationLink(ResourceSymbol resource)
+        {
+            if (resource.TryGetResourceType() is { } resourceType &&
+                resourceType.DeclaringNamespace.ProviderNameEquals(AzNamespaceType.BuiltInName) &&
+                resourceType.DeclaringNamespace.ResourceTypeProvider.HasDefinedType(resourceType.TypeReference))
+            {
+                var provider = resourceType.TypeReference.TypeSegments.First().ToLowerInvariant();
+                var typePath = resourceType.TypeReference.TypeSegments.Skip(1).Select(x => x.ToLowerInvariant());
+
+                return $"https://docs.microsoft.com/azure/templates/{provider}/{string.Join('/', typePath)}?tabs=bicep";
+            }
+
+            return null;
+        }
+
+        private static MarkedStringsOrMarkupContent WithMarkdown(string markdown) => new MarkedStringsOrMarkupContent(new MarkupContent
+        {
+            Kind = MarkupKind.Markdown,
+            Value = markdown,
+        });
+
+        private static MarkedStringsOrMarkupContent WithMarkdown(IEnumerable<string> markdown)
+            => new MarkedStringsOrMarkupContent(markdown.Select(md => new MarkedString(md)));
 
         protected override HoverRegistrationOptions CreateRegistrationOptions(HoverCapability capability, ClientCapabilities clientCapabilities) => new()
         {
@@ -153,4 +232,3 @@ namespace Bicep.LanguageServer.Handlers
         };
     }
 }
-

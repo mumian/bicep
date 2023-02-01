@@ -2,7 +2,12 @@
 // Licensed under the MIT License.
 
 using Bicep.Core.Json;
+using Json.Patch;
+using Json.Path;
+using System;
 using System.Buffers;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 
 namespace Bicep.Core.Extensions
@@ -24,17 +29,14 @@ namespace Bicep.Core.Extensions
         {
             options ??= DefaultDeserializeOptions;
 
-            var bufferWriter = new ArrayBufferWriter<byte>();
-            using (var writer = new Utf8JsonWriter(bufferWriter))
-            {
-                element.WriteTo(writer);
-            }
-
-            return JsonSerializer.Deserialize<T>(bufferWriter.WrittenSpan, options) ??
+            return JsonSerializer.Deserialize<T>(element, options) ??
                 throw new JsonException($"Expected deserialized value of \"{element}\" to be non-null.");
         }
 
-        public static JsonElement? GetPropertyByPath(this JsonElement element, string path)
+        public static JsonElement GetPropertyByPath(this JsonElement element, string path) =>
+            element.TryGetPropertyByPath(path) ?? throw new InvalidOperationException($"The property \"{path}\" does not exist.");
+
+        public static JsonElement? TryGetPropertyByPath(this JsonElement element, string path)
         {
             var current = element;
 
@@ -74,6 +76,32 @@ namespace Bicep.Core.Extensions
 
             return element.Merge(valueElement);
         }
+
+        public static JsonElement Patch(this JsonElement element, params PatchOperation[] operations)
+        {
+            var patch = new JsonPatch(operations);
+            var patched = patch.Apply(element);
+
+            return patched;
+        }
+
+        public static IEnumerable<JsonElement> Select(this JsonElement element, string jsonPathQuery)
+        {
+            var jsonPath = JsonPath.Parse(jsonPathQuery);
+            var result = jsonPath.Evaluate(element);
+
+            if (result.Error is string error)
+            {
+                throw new InvalidOperationException(error);
+            }
+
+            return result.Matches?.Select(match => match.Value) ?? Enumerable.Empty<JsonElement>();
+        }
+
+        public static string ToFormattedString(this JsonElement element) => JsonSerializer.Serialize(element, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+        });
 
         public static JsonElement Merge(this JsonElement element, JsonElement other)
         {

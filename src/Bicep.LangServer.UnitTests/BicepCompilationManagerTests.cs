@@ -6,16 +6,22 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Security.Policy;
 using Bicep.Core;
+using Bicep.Core.Analyzers.Interfaces;
+using Bicep.Core.Analyzers.Linter;
 using Bicep.Core.Configuration;
 using Bicep.Core.Extensions;
 using Bicep.Core.FileSystem;
 using Bicep.Core.Registry;
 using Bicep.Core.Semantics;
 using Bicep.Core.UnitTests;
+using Bicep.Core.UnitTests.FileSystem;
+using Bicep.Core.UnitTests.Mock;
 using Bicep.Core.UnitTests.Utils;
 using Bicep.Core.Workspaces;
 using Bicep.LanguageServer;
+using Bicep.LanguageServer.Extensions;
 using Bicep.LanguageServer.Providers;
 using Bicep.LanguageServer.Telemetry;
 using FluentAssertions;
@@ -31,11 +37,13 @@ namespace Bicep.LangServer.UnitTests
     [TestClass]
     public class BicepCompilationManagerTests
     {
+        private static ServiceBuilder Services => new ServiceBuilder().WithEmptyAzResources();
+
         private const int BaseVersion = 42;
 
         private static readonly MockRepository Repository = new(MockBehavior.Strict);
 
-        private static readonly ConfigurationManager configurationManager = new(new IOFileSystem());
+        private static readonly LinterRulesProvider linterRulesProvider = new();
 
         [NotNull]
         public TestContext? TestContext { get; set; }
@@ -58,7 +66,7 @@ namespace Bicep.LangServer.UnitTests
             manager.GetCompilation(uri).Should().BeNull();
 
             // upsert the compilation
-            manager.UpsertCompilation(uri, null, "hello");
+            manager.UpdateCompilation(uri, null, "hello");
 
             // second get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
@@ -87,13 +95,13 @@ namespace Bicep.LangServer.UnitTests
             var workspace = new Workspace();
             workspace.UpsertSourceFile(originalFile);
 
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // first get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
 
             // upsert the compilation
-            manager.UpsertCompilation(uri, null, "hello");
+            manager.UpdateCompilation(uri, null, "hello");
 
             // second get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
@@ -110,28 +118,23 @@ namespace Bicep.LangServer.UnitTests
 
         [DataTestMethod]
         [DataRow(LanguageConstants.LanguageId)]
-        [DataRow(null)]
-        public void UpsertCompilation_BicepFile_ShouldUpsertSuccessfully(string? languageId)
+        [DataRow(LanguageConstants.ParamsLanguageId)]
+        public void UpsertCompilation_BicepFile_ShouldUpsertSuccessfully(string languageId)
         {
             PublishDiagnosticsParams? receivedParams = null;
 
             var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = CreateUri(languageId);
             var workspace = new Workspace();
 
-            if (languageId is null)
-            {
-                workspace.UpsertSourceFile(SourceFileFactory.CreateBicepFile(uri.ToUri(), ""));
-            }
-
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // first get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
 
             // upsert the compilation
-            manager.UpsertCompilation(uri, BaseVersion, "hello", languageId);
+            manager.OpenCompilation(uri, BaseVersion, "hello", languageId);
             var upserted = manager.GetCompilation(uri);
 
             document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
@@ -141,7 +144,7 @@ namespace Bicep.LangServer.UnitTests
             receivedParams!.Uri.Should().Be(uri);
             receivedParams.Version.Should().Be(BaseVersion);
             receivedParams.Diagnostics.Should().NotBeNullOrEmpty();
-            receivedParams.Diagnostics.Count().Should().Be(1);
+            receivedParams.Diagnostics.Count().Should().Be(string.Equals(languageId, LanguageConstants.ParamsLanguageId, StringComparison.Ordinal) ? 2 : 1);
 
             // reset tracked calls
             document.Invocations.Clear();
@@ -159,28 +162,23 @@ namespace Bicep.LangServer.UnitTests
 
         [TestMethod]
         [DataRow(LanguageConstants.LanguageId)]
-        [DataRow(null)]
-        public void CloseAfterUpsert_ShouldClearDiagnostics(string? languageId)
+        [DataRow(LanguageConstants.ParamsLanguageId)]
+        public void CloseAfterUpsert_ShouldClearDiagnostics(string languageId)
         {
             PublishDiagnosticsParams? receivedParams = null;
 
             var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = CreateUri(languageId);
             var workspace = new Workspace();
 
-            if (languageId is null)
-            {
-                workspace.UpsertSourceFile(SourceFileFactory.CreateBicepFile(uri.ToUri(), ""));
-            }
-
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // first get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
 
             // upsert the compilation
-            manager.UpsertCompilation(uri, BaseVersion, "hello", languageId);
+            manager.OpenCompilation(uri, BaseVersion, "hello", languageId);
 
             document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
 
@@ -189,7 +187,7 @@ namespace Bicep.LangServer.UnitTests
             receivedParams!.Uri.Should().Be(uri);
             receivedParams.Version.Should().Be(BaseVersion);
             receivedParams.Diagnostics.Should().NotBeNullOrEmpty();
-            receivedParams.Diagnostics.Count().Should().Be(1);
+            receivedParams.Diagnostics.Count().Should().Be(string.Equals(languageId, LanguageConstants.ParamsLanguageId, StringComparison.Ordinal) ? 2 : 1);
 
             // reset tracked calls
             document.Invocations.Clear();
@@ -231,28 +229,23 @@ namespace Bicep.LangServer.UnitTests
 
         [TestMethod]
         [DataRow(LanguageConstants.LanguageId)]
-        [DataRow(null)]
-        public void UpsertCompilation_ShouldUpdateDiagnostics(string? languageId)
+        [DataRow(LanguageConstants.ParamsLanguageId)]
+        public void UpsertCompilation_ShouldUpdateDiagnostics(string languageId)
         {
             PublishDiagnosticsParams? receivedParams = null;
 
             var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = CreateUri(languageId);
             var workspace = new Workspace();
 
-            if (languageId is null)
-            {
-                workspace.UpsertSourceFile(SourceFileFactory.CreateBicepFile(uri.ToUri(), ""));
-            }
-
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // first get should not return anything
             manager.GetCompilation(uri).Should().BeNull();
 
             // upsert the compilation
-            manager.UpsertCompilation(uri, BaseVersion, "hello", languageId);
+            manager.OpenCompilation(uri, BaseVersion, "hello", languageId);
             var firstUpserted = manager.GetCompilation(uri);
 
             // should have pushed out diagnostics
@@ -263,7 +256,7 @@ namespace Bicep.LangServer.UnitTests
             receivedParams!.Uri.Should().Be(uri);
             receivedParams.Version.Should().Be(BaseVersion);
             receivedParams.Diagnostics.Should().NotBeNullOrEmpty();
-            receivedParams.Diagnostics.Count().Should().Be(1);
+            receivedParams.Diagnostics.Count().Should().Be(string.Equals(languageId, LanguageConstants.ParamsLanguageId, StringComparison.Ordinal) ? 2 : 1);
 
             // reset tracked calls
             document.Invocations.Clear();
@@ -277,7 +270,7 @@ namespace Bicep.LangServer.UnitTests
 
             // upsert second one
             const int newVersion = BaseVersion + 1;
-            manager.UpsertCompilation(uri, newVersion, "hello\r\nthere\r\n");
+            manager.UpdateCompilation(uri, newVersion, "hello\r\nthere\r\n");
             var secondUpserted = manager.GetCompilation(uri);
 
             secondUpserted.Should().NotBeNull();
@@ -294,7 +287,7 @@ namespace Bicep.LangServer.UnitTests
             receivedParams!.Uri.Should().Be(uri);
             receivedParams.Version.Should().Be(newVersion);
             receivedParams.Diagnostics.Should().NotBeNullOrEmpty();
-            receivedParams.Diagnostics.Count().Should().Be(2);
+            receivedParams.Diagnostics.Count().Should().Be(string.Equals(languageId, LanguageConstants.ParamsLanguageId, StringComparison.Ordinal) ? 3 : 2);
 
             // get latest
             var secondActual = manager.GetCompilation(uri);
@@ -306,9 +299,9 @@ namespace Bicep.LangServer.UnitTests
         {
             var server = Repository.Create<ILanguageServerFacade>();
 
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), new Workspace(), new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), new Workspace(), BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = DocumentUri.File($"{TestContext.TestName}.bicep");
 
             manager.GetCompilation(uri).Should().BeNull();
         }
@@ -321,9 +314,9 @@ namespace Bicep.LangServer.UnitTests
             var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
 
-            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), new Workspace(), new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), new Workspace(), BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = DocumentUri.File($"{TestContext.TestName}.bicep");
 
             manager.CloseCompilation(uri);
 
@@ -342,8 +335,8 @@ namespace Bicep.LangServer.UnitTests
 
         [TestMethod]
         [DataRow(LanguageConstants.LanguageId)]
-        [DataRow(null)]
-        public void FatalException_ShouldProduceCorrectDiagnosticsAndClearThemWhenFileIsClosed(string? languageId)
+        [DataRow(LanguageConstants.ParamsLanguageId)]
+        public void FatalException_ShouldProduceCorrectDiagnosticsAndClearThemWhenFileIsClosed(string languageId)
         {
             PublishDiagnosticsParams? receivedParams = null;
 
@@ -352,20 +345,15 @@ namespace Bicep.LangServer.UnitTests
 
             var provider = Repository.Create<ICompilationProvider>();
             const string expectedMessage = "Internal bicep exception.";
-            provider.Setup(m => m.Create(It.IsAny<IReadOnlyWorkspace>(), It.IsAny<DocumentUri>(), It.IsAny<ImmutableDictionary<ISourceFile, ISemanticModel>>(), It.IsAny<RootConfiguration>())).Throws(new InvalidOperationException(expectedMessage));
+            provider.Setup(m => m.Create(It.IsAny<IReadOnlyWorkspace>(), It.IsAny<DocumentUri>(), It.IsAny<ImmutableDictionary<ISourceFile, ISemanticModel>>())).Throws(new InvalidOperationException(expectedMessage));
 
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = CreateUri(languageId);
             var workspace = new Workspace();
 
-            if (languageId is null)
-            {
-                workspace.UpsertSourceFile(SourceFileFactory.CreateBicepFile(uri.ToUri(), ""));
-            }
-
-            var manager = new BicepCompilationManager(server.Object, provider.Object, workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, provider.Object, workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // upsert should fail because of the mock fatal exception
-            manager.UpsertCompilation(uri, BaseVersion, "fake", languageId);
+            manager.OpenCompilation(uri, BaseVersion, "fake", languageId);
             manager.GetCompilation(uri).Should().BeNull();
 
             // diagnostics should have been published once
@@ -399,8 +387,8 @@ namespace Bicep.LangServer.UnitTests
 
         [TestMethod]
         [DataRow(LanguageConstants.LanguageId)]
-        [DataRow(null)]
-        public void NormalUpsertAfterFatalException_ShouldReplaceDiagnostics(string? languageId)
+        [DataRow(LanguageConstants.ParamsLanguageId)]
+        public void NormalUpsertAfterFatalException_ShouldReplaceDiagnostics(string languageId)
         {
             PublishDiagnosticsParams? receivedParams = null;
 
@@ -411,27 +399,22 @@ namespace Bicep.LangServer.UnitTests
             const string expectedMessage = "Internal bicep exception.";
 
             const int version = 74;
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = CreateUri(languageId);
 
             // start by failing
             bool failUpsert = true;
             provider
-                .Setup(m => m.Create(It.IsAny<IReadOnlyWorkspace>(), It.IsAny<DocumentUri>(), It.IsAny<ImmutableDictionary<ISourceFile, ISemanticModel>>(), It.IsAny<RootConfiguration>()))
-                .Returns<IReadOnlyWorkspace, DocumentUri, ImmutableDictionary<ISourceFile, ISemanticModel>, RootConfiguration>((grouping, documentUri, modelLookup, configuration) => failUpsert
+                .Setup(m => m.Create(It.IsAny<IReadOnlyWorkspace>(), It.IsAny<DocumentUri>(), It.IsAny<ImmutableDictionary<ISourceFile, ISemanticModel>>()))
+                .Returns<IReadOnlyWorkspace, DocumentUri, ImmutableDictionary<ISourceFile, ISemanticModel>>((grouping, documentUri, modelLookup) => failUpsert
                     ? throw new InvalidOperationException(expectedMessage)
-                    : BicepCompilationManagerHelper.CreateEmptyCompilationProvider().Create(grouping, documentUri, modelLookup, configuration));
+                    : BicepCompilationManagerHelper.CreateEmptyCompilationProvider().Create(grouping, documentUri, modelLookup));
 
             var workspace = new Workspace();
 
-            if (languageId is null)
-            {
-                workspace.UpsertSourceFile(SourceFileFactory.CreateBicepFile(uri.ToUri(), ""));
-            }
-
-            var manager = new BicepCompilationManager(server.Object, provider.Object, workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var manager = new BicepCompilationManager(server.Object, provider.Object, workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             // upsert should fail because of the mock fatal exception
-            manager.UpsertCompilation(uri, version, "fake", languageId);
+            manager.OpenCompilation(uri, version, "fake", languageId);
             manager.GetCompilation(uri).Should().BeNull();
 
             // diagnostics should have been published once
@@ -454,7 +437,7 @@ namespace Bicep.LangServer.UnitTests
             failUpsert = false;
 
             // upsert should succeed because we allowed it
-            manager.UpsertCompilation(uri, version, "fake\nfake\nfake\n");
+            manager.UpdateCompilation(uri, version, "fake\nfake\nfake\n");
             var upserted = manager.GetCompilation(uri);
             upserted.Should().NotBeNull();
 
@@ -464,7 +447,7 @@ namespace Bicep.LangServer.UnitTests
             receivedParams.Should().NotBeNull();
             receivedParams!.Uri.Should().Be(uri);
             receivedParams.Version.Should().Be(version);
-            receivedParams.Diagnostics.Should().HaveCount(3);
+            receivedParams.Diagnostics.Should().HaveCount(string.Equals(languageId, LanguageConstants.ParamsLanguageId, StringComparison.Ordinal) ? 4 : 3);
 
             // none of the messages should be our fatal message
             receivedParams.Diagnostics
@@ -510,9 +493,9 @@ module moduleB './moduleB.bicep' = {
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
 
             var fileResolver = new InMemoryFileResolver(fileDict);
-            var compilationProvider = new BicepCompilationProvider(TestTypeHelper.CreateEmptyProvider(), fileResolver, new ModuleDispatcher(new DefaultModuleRegistryProvider(fileResolver, BicepTestConstants.ClientFactory, BicepTestConstants.TemplateSpecRepositoryFactory, BicepTestConstants.Features)));
+            var compilationProvider = new BicepCompilationProvider(BicepTestConstants.FeatureProviderFactory, TestTypeHelper.CreateEmptyProvider(), fileResolver, new ModuleDispatcher(new DefaultModuleRegistryProvider(fileResolver, BicepTestConstants.ClientFactory, BicepTestConstants.TemplateSpecRepositoryFactory, BicepTestConstants.FeatureProviderFactory, BicepTestConstants.BuiltInOnlyConfigurationManager), BicepTestConstants.BuiltInOnlyConfigurationManager), BicepTestConstants.ApiVersionProviderFactory, BicepTestConstants.BuiltInOnlyConfigurationManager, BicepTestConstants.LinterAnalyzer);
 
-            var compilationManager = new BicepCompilationManager(server.Object, compilationProvider, new Workspace(), fileResolver, BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            var compilationManager = new BicepCompilationManager(server.Object, compilationProvider, new Workspace(), BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
 
             diagsReceieved.Should().BeEmpty();
 
@@ -536,19 +519,19 @@ module moduleB './moduleB.bicep' = {
 
             // open the main file
             {
-                compilationManager.UpsertCompilation(uris.main, 1, fileDict[uris.main], "bicep");
+                compilationManager.OpenCompilation(uris.main, 1, fileDict[uris.main], "bicep");
 
                 diagsReceieved.Should().SatisfyRespectively(
-                    x => x.Uri.Should().Equals(uris.main)
+                    x => x.Uri.ToUri().Should().Be(uris.main)
                 );
                 diagsReceieved.Clear();
             }
 
             // open all files
             {
-                compilationManager.UpsertCompilation(uris.moduleA, 1, fileDict[uris.moduleA], "bicep");
-                compilationManager.UpsertCompilation(uris.moduleB, 1, fileDict[uris.moduleB], "bicep");
-                compilationManager.UpsertCompilation(uris.moduleC, 1, fileDict[uris.moduleC], "bicep");
+                compilationManager.OpenCompilation(uris.moduleA, 1, fileDict[uris.moduleA], "bicep");
+                compilationManager.OpenCompilation(uris.moduleB, 1, fileDict[uris.moduleB], "bicep");
+                compilationManager.OpenCompilation(uris.moduleC, 1, fileDict[uris.moduleC], "bicep");
                 diagsReceieved.Clear();
 
                 EnsureSemanticModelsAndSourceFilesDeduplicated();
@@ -556,11 +539,11 @@ module moduleB './moduleB.bicep' = {
 
             // upserting moduleA should only retrigger necessary recompilations
             {
-                compilationManager.UpsertCompilation(uris.moduleA, 2, fileDict[uris.moduleA], "bicep");
+                compilationManager.OpenCompilation(uris.moduleA, 2, fileDict[uris.moduleA], "bicep");
 
                 diagsReceieved.Should().SatisfyRespectively(
-                    x => x.Uri.Should().Equals(uris.main),
-                    x => x.Uri.Should().Equals(uris.moduleA)
+                    x => x.Uri.ToUri().Should().Be(uris.moduleA),
+                    x => x.Uri.ToUri().Should().Be(uris.main)
                 );
                 diagsReceieved.Clear();
 
@@ -576,11 +559,11 @@ module moduleB './moduleB.bicep' = {
 
             // upserting moduleC should only retrigger necessary recompilations
             {
-                compilationManager.UpsertCompilation(uris.moduleC, 2, fileDict[uris.moduleC], "bicep");
+                compilationManager.OpenCompilation(uris.moduleC, 2, fileDict[uris.moduleC], "bicep");
 
                 diagsReceieved.Should().SatisfyRespectively(
-                    x => x.Uri.Should().Equals(uris.main),
-                    x => x.Uri.Should().Equals(uris.moduleC)
+                    x => x.Uri.ToUri().Should().Be(uris.moduleC),
+                    x => x.Uri.ToUri().Should().Be(uris.main)
                 );
                 diagsReceieved.Clear();
 
@@ -589,10 +572,10 @@ module moduleB './moduleB.bicep' = {
 
             // upserting main should only retrigger necessary recompilations
             {
-                compilationManager.UpsertCompilation(uris.main, 3, fileDict[uris.main], "bicep");
+                compilationManager.OpenCompilation(uris.main, 3, fileDict[uris.main], "bicep");
 
                 diagsReceieved.Should().SatisfyRespectively(
-                    x => x.Uri.Should().Equals(uris.main)
+                    x => x.Uri.ToUri().Should().Be(uris.main)
                 );
                 diagsReceieved.Clear();
 
@@ -601,518 +584,95 @@ module moduleB './moduleB.bicep' = {
         }
 
         [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithOverallLinterStateChange_ShouldReturnTelemetryEvent()
+        public void Updates_to_untitled_file_should_match_selected_language()
         {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(1);
-
-            var telemetryEvent = telemetryEvents.First();
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "previousState", "true" },
-                { "currentState", "false" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithNoStateChange_ShouldDoNothing()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Should().BeEmpty();
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithNoEnabledSectionInCurrentConfigurationAndPreviousSettingIsFalse_ShouldFireTelemetryEvent()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(1);
-
-            var telemetryEvent = telemetryEvents.First();
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "previousState", "false" },
-                { "currentState", "true" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithNoEnabledSectionInPreviousConfigurationAndCurrentSettingIsFalse_ShouldFireTelemetryEvent()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(1);
-
-            var telemetryEvent = telemetryEvents.First();
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "previousState", "true" },
-                { "currentState", "false" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithNoEnabledSectionInCurrentConfigurationAndPreviousSettingIsTrue_ShouldDoNothing()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Should().BeEmpty();
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithNoEnabledSectionInPreviousConfigurationAndCurrentSettingIsTrue_ShouldDoNothing()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Should().BeEmpty();
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithEmptyCurrentConfig_ShouldUseDefaultSettingsAndFireTelemetryEvent()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{}";
-
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(1);
-
-            var telemetryEvent = telemetryEvents.First();
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "previousState", "false" },
-                { "currentState", "true" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithEmptyPreviousConfig_ShouldUseDefaultSettingsAndFireTelemetryEvent()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(1);
-
-            var telemetryEvent = telemetryEvents.First();
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.OverallLinterStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "previousState", "true" },
-                { "currentState", "false" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithEmptyCurrentAndPreviousConfig_ShouldDoNothing()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = "{}";
-            var curBicepConfigFileContents = "{}";
-
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Should().BeEmpty();
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithOverallLinterSettingDisabledInBothPreviousAndCurrentConfig_ShouldDoNothing()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": false,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""warning""
-        }
-      }
-    }
-  }
-}";
-
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Should().BeEmpty();
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_WithMismatchInRuleSettingsInPreviousAndCurrentConfig_ShouldFireTelemetryEvent()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""info""
-        },
-        ""no-unused-vars"": {
-          ""level"": ""info""
-        }
-      }
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""warning""
-        },
-        ""no-unused-vars"": {
-          ""level"": ""warning""
-        }
-      }
-    }
-  }
-}";
-
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(2);
-
-            var telemetryEvent = telemetryEvents.First(x => x.Properties is not null && x.Properties["rule"] == "no-unused-params");
-            telemetryEvent.EventName!.Should().Be(TelemetryConstants.EventNames.LinterRuleStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "rule", "no-unused-params" },
-                { "previousDiagnosticLevel", "info" },
-                { "currentDiagnosticLevel", "warning" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-
-            telemetryEvent = telemetryEvents.First(x => x.Properties is not null && x.Properties["rule"] == "no-unused-vars");
-            telemetryEvent.EventName!.Should().Be(TelemetryConstants.EventNames.LinterRuleStateChangeInBicepConfig);
-
-            properties = new Dictionary<string, string>
-            {
-                { "rule", "no-unused-vars" },
-                { "previousDiagnosticLevel", "info" },
-                { "currentDiagnosticLevel", "warning" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-        }
-
-        [TestMethod]
-        public void GetTelemetryEventsForBicepConfigChange_VerifyDefaultRuleSettingsAreUsed()
-        {
-            var compilationManager = CreateBicepCompilationManager();
-
-            var prevBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true
-    }
-  }
-}";
-            var curBicepConfigFileContents = @"{
-  ""analyzers"": {
-    ""core"": {
-      ""verbose"": false,
-      ""enabled"": true,
-      ""rules"": {
-        ""no-unused-params"": {
-          ""level"": ""error""
-        },
-        ""no-unused-vars"": {
-          ""level"": ""error""
-        }
-      }
-    }
-  }
-}";
-            (RootConfiguration prevConfiguration, RootConfiguration curConfiguration) = GetPreviousAndCurrentRootConfiguration(prevBicepConfigFileContents, curBicepConfigFileContents);
-
-            var telemetryEvents = compilationManager.GetTelemetryEventsForBicepConfigChange(prevConfiguration, curConfiguration);
-
-            telemetryEvents.Count().Should().Be(2);
-
-            var telemetryEvent = telemetryEvents.First(x => x.Properties is not null && x.Properties["rule"] == "no-unused-params");
-            telemetryEvent.EventName!.Should().Be(TelemetryConstants.EventNames.LinterRuleStateChangeInBicepConfig);
-
-            var properties = new Dictionary<string, string>
-            {
-                { "rule", "no-unused-params" },
-                { "previousDiagnosticLevel", "warning" },
-                { "currentDiagnosticLevel", "error" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
-
-            telemetryEvent = telemetryEvents.First(x => x.Properties is not null && x.Properties["rule"] == "no-unused-vars");
-            telemetryEvent.EventName!.Should().Be(TelemetryConstants.EventNames.LinterRuleStateChangeInBicepConfig);
-
-            properties = new Dictionary<string, string>
-            {
-                { "rule", "no-unused-vars" },
-                { "previousDiagnosticLevel", "warning" },
-                { "currentDiagnosticLevel", "error" }
-            };
-
-            telemetryEvent.Properties.Should().Equal(properties);
+            PublishDiagnosticsParams? receivedParams = null;
+
+            var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
+            var server = BicepCompilationManagerHelper.CreateMockServer(document);
+            var bicepFileUri = DocumentUri.File("untitled-1");
+            var paramsFileUri = DocumentUri.File("untitled-2");
+            var workspace = new Workspace();
+
+            var manager = new BicepCompilationManager(
+                server: server.Object,
+                provider: BicepCompilationManagerHelper.CreateEmptyCompilationProvider(),
+                workspace: workspace,
+                scheduler: BicepCompilationManagerHelper.CreateMockScheduler().Object,
+                telemetryProvider: BicepTestConstants.CreateMockTelemetryProvider().Object,
+                LinterRulesProvider: linterRulesProvider,
+                bicepAnalyzer: BicepTestConstants.LinterAnalyzer);
+
+            // first gets should not return anything
+            manager.GetCompilation(bicepFileUri).Should().BeNull();
+
+            manager.GetCompilation(paramsFileUri).Should().BeNull();
+
+            // open the untitled bicep file
+            manager.OpenCompilation(bicepFileUri, BaseVersion, string.Empty, LanguageConstants.LanguageId);
+
+            // should have received diagnostics
+            document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
+            receivedParams.Should().NotBeNull();
+            receivedParams!.Uri.Should().Be(bicepFileUri);
+            receivedParams.Version.Should().Be(BaseVersion);
+            receivedParams.Diagnostics.Should().BeEmpty();
+            document.Invocations.Clear();
+
+            // info should now be available for the file
+            manager.GetCompilation(bicepFileUri).Should().NotBeNull();
+
+            // open the untitled params file
+            manager.OpenCompilation(paramsFileUri, BaseVersion, string.Empty, LanguageConstants.ParamsLanguageId);
+
+            // info should now be available for the file
+            manager.GetCompilation(paramsFileUri).Should().NotBeNull();
+
+            // should have received diagnostics
+            document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
+            receivedParams.Should().NotBeNull();
+            receivedParams!.Uri.Should().Be(paramsFileUri);
+            receivedParams.Version.Should().Be(BaseVersion);
+
+            // just a "using" declaration diagnostic
+            receivedParams.Diagnostics.Should().HaveCount(1);
+            document.Invocations.Clear();
+
+            // update the params file
+            manager.UpdateCompilation(paramsFileUri, BaseVersion + 1, "param foo = 42");
+
+            // should have received diagnostics
+            document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
+            receivedParams.Should().NotBeNull();
+            receivedParams!.Uri.Should().Be(paramsFileUri);
+            receivedParams.Version.Should().Be(BaseVersion + 1);
+
+            // just a "using" declaration diagnostic
+            receivedParams.Diagnostics.Should().HaveCount(1);
+            document.Invocations.Clear();
+
+            // update the params file
+            manager.UpdateCompilation(bicepFileUri, BaseVersion + 2, "param foo int\nparam bar string\n");
+
+            // should have received diagnostics
+            document.Verify(m => m.SendNotification(It.IsAny<PublishDiagnosticsParams>()), Times.Once);
+            receivedParams.Should().NotBeNull();
+            receivedParams!.Uri.Should().Be(bicepFileUri);
+            receivedParams.Version.Should().Be(BaseVersion + 2);
+
+            // just two "unused param" diagnostics
+            receivedParams.Diagnostics.Should().HaveCount(2);
+            document.Invocations.Clear();
+
+            // close first file
+            manager.CloseCompilation(bicepFileUri);
+
+            manager.GetCompilation(bicepFileUri).Should().BeNull();
+
+            // close second file
+            manager.CloseCompilation(paramsFileUri);
+
+            manager.GetCompilation(paramsFileUri).Should().BeNull();
         }
 
         [TestMethod]
@@ -1136,13 +696,13 @@ module moduleB './moduleB.bicep' = {
   }
 }";
             var configurationManager = new ConfigurationManager(new IOFileSystem());
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            var testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
 
             var rootConfiguration = GetRootConfiguration(testOutputPath, bicepConfigFileContents, configurationManager);
 
             var telemetryEvent = compilationManager.GetLinterStateTelemetryOnBicepFileOpen(rootConfiguration);
 
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
+            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
 
             IDictionary<string, string> properties = new Dictionary<string, string>
             {
@@ -1152,14 +712,18 @@ module moduleB './moduleB.bicep' = {
                 { "no-hardcoded-env-urls", "warning" },
                 { "no-unused-params", "info" },
                 { "prefer-interpolation", "warning" },
-                { "use-protectedsettings-for-commandtoexecute-secrets", "warning" },
+                { "protect-commandtoexecute-secrets", "warning" },
                 { "no-unnecessary-dependson", "warning" },
                 { "adminusername-should-not-be-literal", "warning" },
                 { "use-stable-vm-image", "warning" },
-                { "secure-parameter-default", "warning" }
+                { "secure-parameter-default", "warning" },
+                { "outputs-should-not-contain-secrets", "warning" },
+                { "no-hardcoded-location", "warning" },
+                { "explicit-values-for-loc-params", "warning" },
+                { "no-loc-expr-outside-params", "warning" },
             };
 
-            telemetryEvent.Properties.Should().Equal(properties);
+            telemetryEvent.Properties.Should().Contain(properties);
         }
 
         [TestMethod]
@@ -1184,13 +748,13 @@ module moduleB './moduleB.bicep' = {
   }
 }";
             var configurationManager = new ConfigurationManager(new IOFileSystem());
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            var testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
 
             var rootConfiguration = GetRootConfiguration(testOutputPath, bicepConfigFileContents, configurationManager);
 
             var telemetryEvent = compilationManager.GetLinterStateTelemetryOnBicepFileOpen(rootConfiguration);
 
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
+            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
 
             IDictionary<string, string> properties = new Dictionary<string, string>
             {
@@ -1207,13 +771,13 @@ module moduleB './moduleB.bicep' = {
 
             var bicepConfigFileContents = @"{}";
             var configurationManager = new ConfigurationManager(new IOFileSystem());
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            var testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
 
             var rootConfiguration = GetRootConfiguration(testOutputPath, bicepConfigFileContents, configurationManager);
 
             var telemetryEvent = compilationManager.GetLinterStateTelemetryOnBicepFileOpen(rootConfiguration);
 
-            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterStateOnBicepFileOpen);
+            telemetryEvent.EventName.Should().Be(TelemetryConstants.EventNames.LinterRuleStateOnBicepFileOpen);
 
             var properties = new Dictionary<string, string>
             {
@@ -1223,25 +787,70 @@ module moduleB './moduleB.bicep' = {
                 { "no-hardcoded-env-urls", "warning" },
                 { "no-unused-params", "warning" },
                 { "prefer-interpolation", "warning" },
-                { "use-protectedsettings-for-commandtoexecute-secrets", "warning" },
+                { "protect-commandtoexecute-secrets", "warning" },
                 { "no-unnecessary-dependson", "warning" },
                 { "adminusername-should-not-be-literal", "warning" },
                 { "use-stable-vm-image", "warning" },
-                { "secure-parameter-default", "warning" }
+                { "secure-parameter-default", "warning" },
+                { "outputs-should-not-contain-secrets", "warning" },
+                { "no-hardcoded-location", "warning" },
+                { "explicit-values-for-loc-params", "warning" },
+                { "no-loc-expr-outside-params", "warning" },
             };
 
-            telemetryEvent.Properties.Should().Equal(properties);
+            telemetryEvent.Properties.Should().Contain(properties);
         }
 
-        private (RootConfiguration, RootConfiguration) GetPreviousAndCurrentRootConfiguration(string prevBicepConfigContents, string curBicepConfigContents)
+        [TestMethod]
+        public void GetTelemetryAboutSourceFiles_ShouldReturnTelemetryEvent()
         {
-            var configurationManager = new ConfigurationManager(new IOFileSystem());
-            var testOutputPath = Path.Combine(TestContext.ResultsDirectory, Guid.NewGuid().ToString());
+            string bicepFileContents = @"param appInsightsName string = 'testAppInsightsName'
 
-            var prevConfiguration = GetRootConfiguration(testOutputPath, prevBicepConfigContents, configurationManager);
-            var curConfiguration = GetRootConfiguration(testOutputPath, curBicepConfigContents, configurationManager);
+resource applicationInsights 'Microsoft.Insights/components@2015-05-01' = {
+  name: appInsightsName
+  location: resourceGroup().location
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+  }
+}
 
-            return (prevConfiguration, curConfiguration);
+param location string = 'testLocation'";
+            var testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
+            var bicepFilePath = FileHelper.SaveResultFile(TestContext, "main.bicep", bicepFileContents, testOutputPath);
+            var mainUri = DocumentUri.FromFileSystemPath(bicepFilePath).ToUri();
+
+            var bicepFile = SourceFileFactory.CreateBicepFile(mainUri, bicepFileContents);
+
+            var compilation = Services.BuildCompilation(bicepFileContents);
+            var diagnostics = compilation.GetEntrypointSemanticModel().GetAllDiagnostics().ToDiagnostics(bicepFile.LineStarts);
+
+            var compilationManager = CreateBicepCompilationManager();
+
+            var telemetryEvent = compilationManager.GetTelemetryAboutSourceFiles(compilation.GetEntrypointSemanticModel(),
+                                                                                 bicepFile.FileUri,
+                                                                                 ImmutableHashSet.Create<ISourceFile>(bicepFile),
+                                                                                 diagnostics);
+
+            var properties = new Dictionary<string, string>
+            {
+                { "Modules", "0" },
+                { "Parameters", "2" },
+                { "Resources", "1" },
+                { "Variables", "0" },
+                { "FileSizeInBytes", "294" },
+                { "LineCount", "12" },
+                { "Errors", "0" },
+                { "Warnings", "3" },
+                { "ModulesInReferencedFiles", "0" },
+                { "ParentResourcesInReferencedFiles", "0" },
+                { "ParametersInReferencedFiles", "0" },
+                { "VariablesInReferencedFiles", "0" }
+            };
+
+            telemetryEvent.Should().NotBeNull();
+            telemetryEvent!.EventName.Should().Be(TelemetryConstants.EventNames.BicepFileOpen);
+            telemetryEvent.Properties.Should().Contain(properties);
         }
 
         private RootConfiguration GetRootConfiguration(string testOutputPath, string bicepConfigContents, ConfigurationManager configurationManager)
@@ -1258,11 +867,17 @@ module moduleB './moduleB.bicep' = {
 
             var document = BicepCompilationManagerHelper.CreateMockDocument(p => receivedParams = p);
             var server = BicepCompilationManagerHelper.CreateMockServer(document);
-            var uri = DocumentUri.File(this.TestContext.TestName);
+            var uri = DocumentUri.File($"{TestContext.TestName}.bicep");
             var workspace = new Workspace();
 
-            return new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, new FileResolver(), BicepCompilationManagerHelper.CreateMockScheduler().Object, configurationManager, BicepCompilationManagerHelper.CreateMockTelemetryProvider().Object);
+            return new BicepCompilationManager(server.Object, BicepCompilationManagerHelper.CreateEmptyCompilationProvider(), workspace, BicepCompilationManagerHelper.CreateMockScheduler().Object, BicepTestConstants.CreateMockTelemetryProvider().Object, linterRulesProvider, BicepTestConstants.LinterAnalyzer);
         }
+
+        private DocumentUri CreateUri(string languageId) => DocumentUri.File(this.TestContext.TestName + (languageId switch
+        {
+            LanguageConstants.LanguageId => LanguageConstants.LanguageFileExtension,
+            LanguageConstants.ParamsLanguageId => LanguageConstants.ParamsFileExtension,
+            _ => LanguageConstants.LanguageFileExtension
+        }));
     }
 }
-

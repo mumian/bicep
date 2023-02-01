@@ -8,12 +8,12 @@ using System.Reflection;
 using Bicep.Core.Diagnostics;
 using Bicep.Core.Extensions;
 using Bicep.Core.FileSystem;
-using Bicep.Core.Parsing;
 using Bicep.Core.Semantics;
 using Bicep.Core.Semantics.Namespaces;
 using Bicep.Core.Syntax;
 using Bicep.Core.TypeSystem;
 using Bicep.Core.TypeSystem.Az;
+using Bicep.Core.UnitTests.Assertions;
 using Bicep.Core.UnitTests.Utils;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -33,7 +33,13 @@ namespace Bicep.Core.UnitTests.TypeSystem
             var matches = GetMatches(functionName, argumentTypes, out _, out _);
             matches.Should().HaveCount(1);
 
-            matches.Single().ReturnTypeBuilder(Repository.Create<IBinder>().Object, Repository.Create<IFileResolver>().Object, Repository.Create<IDiagnosticWriter>().Object, Enumerable.Empty<FunctionArgumentSyntax>().ToImmutableArray(), Enumerable.Empty<TypeSymbol>().ToImmutableArray()).Should().BeSameAs(expectedReturnType);
+            var functionCall = SyntaxFactory.CreateFunctionCall("foo");
+
+            // Since we're invoking the function overload with 0 arguments, a function evaluation failure (BCP234) is not unexpected.
+            var mockDiagnosticWriter = Repository.Create<IDiagnosticWriter>();
+            mockDiagnosticWriter.Setup(writer => writer.Write(It.Is<IDiagnostic>(diag => diag.Code == "BCP234")));
+
+            matches.Single().ResultBuilder(Repository.Create<IBinder>().Object, Repository.Create<IFileResolver>().Object, mockDiagnosticWriter.Object, functionCall, Enumerable.Empty<TypeSymbol>().ToImmutableArray()).Type.Should().BeSameAs(expectedReturnType);
         }
 
         [DataTestMethod]
@@ -43,7 +49,13 @@ namespace Bicep.Core.UnitTests.TypeSystem
             var matches = GetMatches(functionName, Enumerable.Repeat(LanguageConstants.Any, numberOfArguments).ToList(), out _, out _);
             matches.Should().HaveCount(expectedReturnTypes.Count);
 
-            matches.Select(m => m.ReturnTypeBuilder(Repository.Create<IBinder>().Object, Repository.Create<IFileResolver>().Object, Repository.Create<IDiagnosticWriter>().Object, Enumerable.Empty<FunctionArgumentSyntax>().ToImmutableArray(), Enumerable.Empty<TypeSymbol>().ToImmutableArray())).Should().BeEquivalentTo(expectedReturnTypes);
+            var functionCall = SyntaxFactory.CreateFunctionCall("foo");
+
+            // Since we're invoking the function overload with 0 arguments, a function evaluation failure (BCP234) is not unexpected.
+            var mockDiagnosticWriter = Repository.Create<IDiagnosticWriter>();
+            mockDiagnosticWriter.Setup(writer => writer.Write(It.Is<IDiagnostic>(diag => diag.Code == "BCP234")));
+
+            matches.Select(m => m.ResultBuilder(Repository.Create<IBinder>().Object, Repository.Create<IFileResolver>().Object, mockDiagnosticWriter.Object, functionCall, Enumerable.Empty<TypeSymbol>().ToImmutableArray()).Type).Should().BeEquivalentTo(expectedReturnTypes);
         }
 
         [DataTestMethod]
@@ -93,6 +105,282 @@ namespace Bicep.Core.UnitTests.TypeSystem
             }
         }
 
+        [TestMethod]
+        public void LengthOfNonLiteralTuplesIsLiteral()
+        {
+            var evaluated = EvaluateFunction("length",
+                new List<TypeSymbol> { new TupleType("nonLiteralTuple", ImmutableArray.Create<ITypeReference>(LanguageConstants.Int, LanguageConstants.String, LanguageConstants.Bool), default) },
+                new FunctionArgumentSyntax[0]);
+
+            evaluated.Type.Should().Be(new IntegerLiteralType(3));
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetLiteralTransformations), DynamicDataSourceType.Method, DynamicDataDisplayName = nameof(GetDisplayName))]
+        public void LiteralTransformationsYieldLiteralReturnType(string displayName, string functionName, IList<TypeSymbol> argumentTypes, FunctionArgumentSyntax[] arguments, TypeSymbol expectedReturnType)
+        {
+            EvaluateFunction(functionName, argumentTypes, arguments).Type.Should().Be(expectedReturnType);
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetInputsThatFlattenToArrayOfAny), DynamicDataSourceType.Method)]
+        public void ShouldFlattenToArrayOfAny(TypeSymbol typeToFlatten)
+        {
+            EvaluateFunction("flatten", new List<TypeSymbol> { typeToFlatten }, new[] { new FunctionArgumentSyntax(TestSyntaxFactory.CreateArray(Enumerable.Empty<SyntaxBase>())) })
+                .Type.As<ArrayType>()
+                .Item.Should().Be(LanguageConstants.Any);
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetFlattenPositiveTestCases), DynamicDataSourceType.Method)]
+        public void ShouldFlattenTo(TypeSymbol typeToFlatten, TypeSymbol expected)
+        {
+            TypeValidator.AreTypesAssignable(EvaluateFunction("flatten", new List<TypeSymbol> { typeToFlatten }, new[] { new FunctionArgumentSyntax(TestSyntaxFactory.CreateArray(Enumerable.Empty<SyntaxBase>())) }).Type, expected).Should().BeTrue();
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetFlattenNegativeTestCases), DynamicDataSourceType.Method)]
+        public void ShouldNotFlatten(TypeSymbol typeToFlatten, params string[] diagnosticMessages)
+        {
+            EvaluateFunction("flatten", new List<TypeSymbol> { typeToFlatten }, new[] { new FunctionArgumentSyntax(TestSyntaxFactory.CreateArray(Enumerable.Empty<SyntaxBase>())) }).Type.GetDiagnostics().Cast<IDiagnostic>()
+                .Should().HaveDiagnostics(diagnosticMessages.Select(message => ("BCP309", DiagnosticLevel.Error, message)));
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetFirstTestCases), DynamicDataSourceType.Method)]
+        public void FirstReturnsCorrectType(TypeSymbol inputArrayType, TypeSymbol expected)
+        {
+            TypeValidator.AreTypesAssignable(EvaluateFunction("first", new List<TypeSymbol> { inputArrayType }, new[] { new FunctionArgumentSyntax(TestSyntaxFactory.CreateArray(Enumerable.Empty<SyntaxBase>())) }).Type, expected).Should().BeTrue();
+        }
+
+        [DataTestMethod]
+        [DynamicData(nameof(GetLastTestCases), DynamicDataSourceType.Method)]
+        public void LastReturnsCorrectType(TypeSymbol inputArrayType, TypeSymbol expected)
+        {
+            TypeValidator.AreTypesAssignable(EvaluateFunction("last", new List<TypeSymbol> { inputArrayType }, new[] { new FunctionArgumentSyntax(TestSyntaxFactory.CreateArray(Enumerable.Empty<SyntaxBase>())) }).Type, expected).Should().BeTrue();
+        }
+
+        private FunctionResult EvaluateFunction(string functionName, IList<TypeSymbol> argumentTypes, FunctionArgumentSyntax[] arguments)
+        {
+            var matches = GetMatches(functionName, argumentTypes, out _, out _);
+            matches.Should().HaveCount(1);
+
+            return matches.Single().ResultBuilder(
+                Repository.Create<IBinder>().Object,
+                Repository.Create<IFileResolver>().Object,
+                Repository.Create<IDiagnosticWriter>().Object,
+                SyntaxFactory.CreateFunctionCall(functionName, arguments),
+                argumentTypes.ToImmutableArray());
+        }
+
+        private static IEnumerable<object[]> GetInputsThatFlattenToArrayOfAny() => new[]
+        {
+            new object[] { LanguageConstants.Any },
+            new object[] { LanguageConstants.Array },
+            new object[] { TypeHelper.CreateTypeUnion(new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), LanguageConstants.Any) },
+            new object[] { TypeHelper.CreateTypeUnion(new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), LanguageConstants.Array) },
+            new object[] { TypeHelper.CreateTypeUnion(new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), new TypedArrayType(LanguageConstants.Array, default)) },
+            new object[] { new TypedArrayType(TypeHelper.CreateTypeUnion(new TypedArrayType(LanguageConstants.String, default), LanguageConstants.Any), default) },
+            new object[] { new TypedArrayType(TypeHelper.CreateTypeUnion(new TypedArrayType(LanguageConstants.String, default), LanguageConstants.Array), default) },
+        };
+
+        private static IEnumerable<object[]> GetFlattenPositiveTestCases() => new[]
+        {
+            // flatten(string[][]) -> string[]
+            new object[] { new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), new TypedArrayType(LanguageConstants.String, default) },
+            // flatten((string[] | int[])[]) -> (string | int)[]
+            new object[]
+            {
+                new TypedArrayType(TypeHelper.CreateTypeUnion(new TypedArrayType(LanguageConstants.String, default), new TypedArrayType(LanguageConstants.Int, default)), default),
+                new TypedArrayType(TypeHelper.CreateTypeUnion(LanguageConstants.String, LanguageConstants.Int), default),
+            },
+            // flatten(string[][] | int[][]) -> (string | int)[]
+            new object[]
+            {
+                TypeHelper.CreateTypeUnion(new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), new TypedArrayType(new TypedArrayType(LanguageConstants.Int, default), default)),
+                new TypedArrayType(TypeHelper.CreateTypeUnion(LanguageConstants.String, LanguageConstants.Int), default),
+            },
+            // flatten([[1, 2], [3, 4]]) -> [1, 2, 3, 4]
+            new object[]
+            {
+                new TupleType("[[1, 2], [3, 4]]",
+                    ImmutableArray.Create<ITypeReference>(
+                        new TupleType("[1, 2]", ImmutableArray.Create<ITypeReference>(new IntegerLiteralType(1), new IntegerLiteralType(2)), default),
+                        new TupleType("[3, 4]", ImmutableArray.Create<ITypeReference>(new IntegerLiteralType(3), new IntegerLiteralType(4)), default)),
+                    default),
+                new TupleType("[1, 2, 3, 4]", ImmutableArray.Create<ITypeReference>(new IntegerLiteralType(1), new IntegerLiteralType(2), new IntegerLiteralType(3), new IntegerLiteralType(4)), default),
+            },
+            // flatten([[1, 2], (3 | 4)[]]) -> (1 | 2 | 3 | 4)[]
+            new object[]
+            {
+                new TupleType("[[1, 2], (3, 4)[]]",
+                    ImmutableArray.Create<ITypeReference>(
+                        new TupleType("[1, 2]", ImmutableArray.Create<ITypeReference>(new IntegerLiteralType(1), new IntegerLiteralType(2)), default),
+                        new TypedArrayType(TypeHelper.CreateTypeUnion(new IntegerLiteralType(3), new IntegerLiteralType(4)), default)),
+                    default),
+                new TypedArrayType(TypeHelper.CreateTypeUnion(new IntegerLiteralType(1), new IntegerLiteralType(2), new IntegerLiteralType(3), new IntegerLiteralType(4)), default),
+            },
+        };
+
+        private static IEnumerable<object[]> GetFlattenNegativeTestCases() => new[]
+        {
+            // flatten(string[]) -> <error>
+            new object[] { new TypedArrayType(LanguageConstants.String, default), @"Values of type ""string[]"" cannot be flattened because ""string"" is not an array type." },
+            // flatten((string[] | string)[]) -> <error>
+            new object[] { new TypedArrayType(TypeHelper.CreateTypeUnion(new TypedArrayType(LanguageConstants.String, default), LanguageConstants.String), default), @"Values of type ""(string | string[])[]"" cannot be flattened because ""string"" is not an array type." },
+            // flatten((string[] | string | int)[]) -> <error>
+            new object[] {
+                new TypedArrayType(TypeHelper.CreateTypeUnion(new TypedArrayType(LanguageConstants.String, default), LanguageConstants.String, LanguageConstants.Int), default),
+                @"Values of type ""(int | string | string[])[]"" cannot be flattened because ""int"" is not an array type.",
+                @"Values of type ""(int | string | string[])[]"" cannot be flattened because ""string"" is not an array type.",
+            },
+            // flatten(string[][] | bool[]) -> <error>
+            new object[] {
+                TypeHelper.CreateTypeUnion(new TypedArrayType(new TypedArrayType(LanguageConstants.String, default), default), new TypedArrayType(LanguageConstants.Bool, default)),
+                @"Values of type ""bool[] | string[][]"" cannot be flattened because ""bool"" is not an array type.",
+            },
+        };
+
+        private static IEnumerable<object[]> GetFirstTestCases() => new[]
+        {
+            // first(resourceGroup[]) -> resourceGroup
+            new object[] { 
+                new TypedArrayType(LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup), default),
+                TypeHelper.CreateTypeUnion(LanguageConstants.Null, LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup))
+            },
+            // first(['test', 3]) -> 'test'
+            new object[] {
+                new TupleType("['test', 3]",
+                    ImmutableArray.Create<ITypeReference>(
+                        new StringLiteralType("test"),
+                        new IntegerLiteralType(3)
+                    ),
+                default),
+                new StringLiteralType("test")
+            },
+            // first([resourceGroup, subscription]) => resourceGroup
+            new object[] {
+                new TupleType("[resourceGroup, subscription]",
+                    ImmutableArray.Create<ITypeReference>(
+                        LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup),
+                        LanguageConstants.CreateResourceScopeReference(ResourceScope.Subscription)
+                    ),
+                default),
+                LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup)
+            }
+        };
+
+        private static IEnumerable<object[]> GetLastTestCases() => new[]
+        {
+            // last(resourceGroup[]) -> resourceGroup
+            new object[] { 
+                new TypedArrayType(LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup), default),
+                TypeHelper.CreateTypeUnion(LanguageConstants.Null, LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup))
+            },
+            // last(['test', 3]) -> 3
+            new object[] {
+                new TupleType("['test', 3]",
+                    ImmutableArray.Create<ITypeReference>(
+                        new StringLiteralType("test"),
+                        new IntegerLiteralType(3)
+                    ),
+                default),
+                new IntegerLiteralType(3)
+            },
+            // last([resourceGroup, subscription]) => subscription
+            new object[] {
+                new TupleType("[resourceGroup, subscription]",
+                    ImmutableArray.Create<ITypeReference>(
+                        LanguageConstants.CreateResourceScopeReference(ResourceScope.ResourceGroup),
+                        LanguageConstants.CreateResourceScopeReference(ResourceScope.Subscription)
+                    ),
+                default),
+                LanguageConstants.CreateResourceScopeReference(ResourceScope.Subscription)
+            }
+        };
+
+        private static IEnumerable<object[]> GetLiteralTransformations()
+        {
+            FunctionArgumentSyntax ToFunctionArgumentSyntax(object argument) => argument switch
+            {
+                string str => new(TestSyntaxFactory.CreateString(str)),
+                string[] strArray => new(TestSyntaxFactory.CreateArray(strArray.Select(TestSyntaxFactory.CreateString))),
+                int intVal => new(TestSyntaxFactory.CreateInt((ulong) intVal)),
+                int[] intArray => new(TestSyntaxFactory.CreateArray(intArray.Select(@int => TestSyntaxFactory.CreateInt((ulong) @int)))),
+                bool boolVal => new(TestSyntaxFactory.CreateBool(boolVal)),
+                bool[] boolArray => new(TestSyntaxFactory.CreateArray(boolArray.Select(TestSyntaxFactory.CreateBool))),
+                _ => throw new NotImplementedException($"Unable to transform {argument} to a literal syntax node.")
+            };
+
+            TypeSymbol ToTypeLiteral(object? argument) => argument switch
+            {
+                string str => new StringLiteralType(str),
+                string[] strArray => new TupleType($"[{string.Join(", ", strArray.Select(str => $"'{str}'"))}]", strArray.Select(str => new StringLiteralType(str)).ToImmutableArray<ITypeReference>(), default),
+                int intVal => new IntegerLiteralType(intVal),
+                int[] intArray => new TupleType("", intArray.Select(@int => new IntegerLiteralType(@int)).ToImmutableArray<ITypeReference>(), default),
+                bool boolVal => new BooleanLiteralType(boolVal),
+                bool[] boolArray => new TupleType("", boolArray.Select(@bool => new BooleanLiteralType(@bool)).ToImmutableArray<ITypeReference>(), default),
+                null => LanguageConstants.Null,
+                _ => throw new NotImplementedException($"Unable to transform {argument} to a type literal.")
+            };
+
+            object[] CreateRow(object? returnedLiteral, string functionName, params object[] argumentLiterals)
+            {
+                var argumentLiteralSyntaxes = argumentLiterals.Select(ToFunctionArgumentSyntax).ToArray();
+                var argumentTypeLiterals = argumentLiterals.Select(ToTypeLiteral).ToList();
+
+                string displayName = $@"{functionName}({string.Join(", ", argumentLiterals.Select(l => $@"""{l}"""))}): ""{returnedLiteral}""";
+                return new object[] { displayName, functionName, argumentTypeLiterals, argumentLiteralSyntaxes, ToTypeLiteral(returnedLiteral) };
+            }
+
+            return new[]
+            {
+                CreateRow("IEZpenog", "base64", " Fizz "),
+                CreateRow(" Fizz ", "base64ToString", "IEZpenog"),
+                CreateRow("data:text/plain;charset=utf-8;base64,IEZpenog", "dataUri", " Fizz "),
+                CreateRow(" Fizz ", "dataUriToString", "data:text/plain;charset=utf-8;base64,IEZpenog"),
+                CreateRow("F", "first", "Fizz"),
+                CreateRow("z", "last", "Fizz"),
+                CreateRow(" fizz ", "toLower", " Fizz "),
+                CreateRow(" FIZZ ", "toUpper", " Fizz "),
+                CreateRow("Fizz", "trim", " Fizz "),
+                CreateRow("%20Fizz%20", "uriComponent", " Fizz "),
+                CreateRow(" Fizz ", "uriComponentToString", "%20Fizz%20"),
+                CreateRow("byghxckddilkc", "uniqueString", "snap", "crackle", "pop"),
+                CreateRow("2ed86837-7c7c-5eaa-9864-dd077fd19b0d", "guid", "foo", "bar", "baz"),
+                CreateRow("food", "replace", "foot", "t", "d"),
+                CreateRow("1/2/3/True", "format", "{0}/{1}/{2}/{3}", 1, 2, 3, true),
+                CreateRow("   00", "padLeft", "00", 5, " "),
+                CreateRow(5, "length", "table"),
+                CreateRow(5, "length", new[] { new[] { 1, 2, 3, 4, 5 } }),
+                CreateRow("https://github.com/Azure/bicep", "uri", "https://github.com/another/repo", "/Azure/bicep"),
+                CreateRow("foo", "substring", "foot", 0, 3),
+                CreateRow("foo", "take", "foot", 3),
+                CreateRow("t", "skip", "foot", 3),
+                CreateRow(false, "empty", "non-empty string"),
+                CreateRow(true, "contains", "foot", "foo"),
+                CreateRow(1, "indexOf", "food", "o"),
+                CreateRow(2, "lastIndexOf", "food", "o"),
+                CreateRow(true, "startsWith", "food", "foo"),
+                CreateRow(true, "endsWith", "foot", "t"),
+                CreateRow(1, "min", 10, 4, 1, 6),
+                CreateRow(10, "max", 10, 4, 1, 6),
+                CreateRow(new[] { "fizz", "buzz", "pop" }, "split", "fizz,buzz,pop", ","),
+                CreateRow(new[] { "fizz", "buzz" }, "take", new[] { "fizz", "buzz", "pop" }, 2),
+                CreateRow(true, "contains", new[] { "fizz", "buzz", "pop" }, "fizz"),
+                CreateRow(new[] { "pop" }, "intersection", new[] { "fizz", "buzz", "pop" }, new[] { "snap", "crackle", "pop" }),
+                CreateRow(new[] { "fizz", "buzz", "pop" }, "union", new[] { "fizz", "buzz" }, new[] { "pop" }),
+                CreateRow("fizz", "first", new[] { new[] { "fizz", "buzz", "pop" } }),
+                CreateRow(null, "first", new[] { Array.Empty<string>() }),
+                CreateRow("pop", "last", new[] { new[] { "fizz", "buzz", "pop" } }),
+                CreateRow(null, "last", new[] { Array.Empty<string>() }),
+                CreateRow(0, "indexOf", new[] { "fizz", "buzz", "pop", "fizz" }, "fizz"),
+                CreateRow(3, "lastIndexOf", new[] { "fizz", "buzz", "pop", "fizz" }, "fizz"),
+                CreateRow(1, "min", new[] { 10, 4, 1, 6 }),
+                CreateRow(10, "max", new[] { 10, 4, 1, 6 }),
+            };
+        }
+
         public static string GetDisplayName(MethodInfo method, object[] row)
         {
             row.Length.Should().BeGreaterThan(0);
@@ -128,12 +416,10 @@ namespace Bicep.Core.UnitTests.TypeSystem
             //vararg function
             yield return CreateRow("union", LanguageConstants.Object, LanguageConstants.Object, LanguageConstants.Object, LanguageConstants.Object);
 
-            yield return CreateRow("length", LanguageConstants.Int, LanguageConstants.Any);
             yield return CreateRow("length", LanguageConstants.Int, LanguageConstants.String);
             yield return CreateRow("length", LanguageConstants.Int, LanguageConstants.Object);
             yield return CreateRow("length", LanguageConstants.Int, LanguageConstants.Array);
-            yield return CreateRow("length", LanguageConstants.Int, TypeHelper.CreateTypeUnion(LanguageConstants.Array, LanguageConstants.String));
-            yield return CreateRow("length", LanguageConstants.Int, TypeHelper.CreateTypeUnion(LanguageConstants.Array, LanguageConstants.String, LanguageConstants.Object));
+            yield return CreateRow("length", LanguageConstants.Int, TypeHelper.CreateTypeUnion(LanguageConstants.String, LanguageConstants.Object));
         }
 
         private static IEnumerable<object[]> GetAmbiguousMatchData()
@@ -148,6 +434,7 @@ namespace Bicep.Core.UnitTests.TypeSystem
             yield return CreateRow("concat", 2, LanguageConstants.String, LanguageConstants.Array);
             yield return CreateRow("contains", 2, LanguageConstants.Bool, LanguageConstants.Bool, LanguageConstants.Bool);
             yield return CreateRow("base64", 1, LanguageConstants.String);
+            yield return CreateRow("length", 1, LanguageConstants.Int, LanguageConstants.Int);
         }
 
         private static IEnumerable<object[]> GetArgumentCountMismatchData()
@@ -228,11 +515,11 @@ namespace Bicep.Core.UnitTests.TypeSystem
             out List<ArgumentCountMismatch> argumentCountMismatches,
             out List<ArgumentTypeMismatch> argumentTypeMismatches)
         {
-            var namespaceProvider = new DefaultNamespaceProvider(new AzResourceTypeLoader(), BicepTestConstants.Features);
+            var namespaceProvider = new DefaultNamespaceProvider(new AzResourceTypeLoader());
 
             var namespaces = new[] {
-                namespaceProvider.TryGetNamespace("az", "az", ResourceScope.ResourceGroup)!,
-                namespaceProvider.TryGetNamespace("sys", "sys", ResourceScope.ResourceGroup)!,
+                namespaceProvider.TryGetNamespace("az", "az", ResourceScope.ResourceGroup, BicepTestConstants.Features)!,
+                namespaceProvider.TryGetNamespace("sys", "sys", ResourceScope.ResourceGroup, BicepTestConstants.Features)!,
             };
 
             var matches = new List<FunctionOverload>();
@@ -255,4 +542,3 @@ namespace Bicep.Core.UnitTests.TypeSystem
         }
     }
 }
-

@@ -6,6 +6,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using Azure.Deployments.Expression.Expressions;
 using Bicep.Core.Diagnostics;
+using Bicep.Core.Intermediate;
 using Bicep.Core.Parsing;
 using Bicep.Core.Semantics;
 using Bicep.Core.Semantics.Metadata;
@@ -42,7 +43,7 @@ namespace Bicep.Core.Emit
             /// <summary>
             /// The symbol of the resource being extended or null.
             /// </summary>
-            public ResourceMetadata? ResourceScope { get; set; }
+            public DeclaredResourceMetadata? ResourceScope { get; set; }
 
             /// <summary>
             /// The expression for the loop index. This is used with loops when indexing into resource collections.
@@ -129,7 +130,7 @@ namespace Bicep.Core.Emit
                         _ => new ScopeData { RequestedScope = ResourceScope.ResourceGroup, SubscriptionIdProperty = type.Arguments[0].Expression, ResourceGroupProperty = type.Arguments[1].Expression, IndexExpression = indexExpression },
                     };
                 case { } when scopeSymbol is ResourceSymbol targetResourceSymbol:
-                    if (semanticModel.ResourceMetadata.TryLookup(targetResourceSymbol.DeclaringSyntax) is not { } targetResource)
+                    if (semanticModel.ResourceMetadata.TryLookup(targetResourceSymbol.DeclaringSyntax) is not DeclaredResourceMetadata targetResource)
                     {
                         return null;
                     }
@@ -155,7 +156,7 @@ namespace Bicep.Core.Emit
                                 return null;
                             }
 
-                            return new ScopeData { RequestedScope = ResourceScope.ResourceGroup, SubscriptionIdProperty = rgScopeData?.SubscriptionIdProperty, ResourceGroupProperty = targetResource.NameSyntax, IndexExpression = indexExpression };
+                            return new ScopeData { RequestedScope = ResourceScope.ResourceGroup, SubscriptionIdProperty = rgScopeData?.SubscriptionIdProperty, ResourceGroupProperty = targetResource.TryGetNameSyntax(), IndexExpression = indexExpression };
                         }
                     }
 
@@ -173,7 +174,7 @@ namespace Bicep.Core.Emit
                                 return null;
                             }
 
-                            return new ScopeData { RequestedScope = ResourceScope.ManagementGroup, ManagementGroupNameProperty = targetResource.NameSyntax, IndexExpression = indexExpression };
+                            return new ScopeData { RequestedScope = ResourceScope.ManagementGroup, ManagementGroupNameProperty = targetResource.TryGetNameSyntax(), IndexExpression = indexExpression };
                         }
                     }
 
@@ -315,60 +316,6 @@ namespace Bicep.Core.Emit
             }
         }
 
-        public static void EmitResourceScopeProperties(SemanticModel semanticModel, ScopeData scopeData, ExpressionEmitter expressionEmitter, SyntaxBase newContext)
-        {
-            if (scopeData.ResourceScope is { } scopeResource)
-            {
-                // emit the resource id of the resource being extended
-                expressionEmitter.EmitProperty("scope", () => expressionEmitter.EmitUnqualifiedResourceId(scopeResource, scopeData.IndexExpression, newContext));
-            }
-            else if (scopeData.RequestedScope == ResourceScope.Tenant && semanticModel.TargetScope != ResourceScope.Tenant)
-            {
-                // emit the "/" to allow cross-scope deployment of a Tenant resource from another deployment scope
-                expressionEmitter.EmitProperty("scope", "/");
-            }
-        }
-
-        public static void EmitModuleScopeProperties(ResourceScope targetScope, ScopeData scopeData, ExpressionEmitter expressionEmitter, SyntaxBase newContext)
-        {
-            switch (scopeData.RequestedScope)
-            {
-                case ResourceScope.Tenant:
-                    expressionEmitter.EmitProperty("scope", new JTokenExpression("/"));
-                    return;
-                case ResourceScope.ManagementGroup:
-                    if (scopeData.ManagementGroupNameProperty is not null)
-                    {
-                        // The template engine expects an unqualified resourceId for the management group scope if deploying at tenant or management group scope
-                        var useFullyQualifiedResourceId = targetScope != ResourceScope.Tenant && targetScope != ResourceScope.ManagementGroup;
-                        expressionEmitter.EmitProperty("scope", expressionEmitter.GetManagementGroupResourceId(scopeData.ManagementGroupNameProperty, scopeData.IndexExpression, newContext, useFullyQualifiedResourceId));
-                    }
-                    return;
-                case ResourceScope.Subscription:
-                    if (scopeData.SubscriptionIdProperty is not null)
-                    {
-                        expressionEmitter.EmitProperty("subscriptionId", scopeData.SubscriptionIdProperty);
-                    }
-                    else if (targetScope == ResourceScope.ResourceGroup)
-                    {
-                        expressionEmitter.EmitProperty("subscriptionId", new FunctionExpression("subscription", Array.Empty<LanguageExpression>(), new LanguageExpression[] { new JTokenExpression("subscriptionId") }));
-                    }
-                    return;
-                case ResourceScope.ResourceGroup:
-                    if (scopeData.SubscriptionIdProperty is not null)
-                    {
-                        expressionEmitter.EmitProperty("subscriptionId", () => expressionEmitter.EmitExpression(scopeData.SubscriptionIdProperty, scopeData.IndexExpression, newContext));
-                    }
-                    if (scopeData.ResourceGroupProperty is not null)
-                    {
-                        expressionEmitter.EmitProperty("resourceGroup", () => expressionEmitter.EmitExpression(scopeData.ResourceGroupProperty, scopeData.IndexExpression, newContext));
-                    }
-                    return;
-                default:
-                    throw new InvalidOperationException($"Cannot format resourceId for scope {scopeData.RequestedScope}");
-            }
-        }
-
         public static TypeProperty CreateExistingResourceScopeProperty(ResourceScope validScopes, TypePropertyFlags propertyFlags) =>
             CreateResourceScopePropertyInternal(validScopes, propertyFlags);
 
@@ -389,7 +336,7 @@ namespace Bicep.Core.Emit
             return new(LanguageConstants.ResourceScopePropertyName, scopeReference, scopePropertyFlags);
         }
 
-        private static ResourceMetadata? GetRootResource(IReadOnlyDictionary<ResourceMetadata, ScopeData> scopeInfo, ResourceMetadata resource)
+        private static DeclaredResourceMetadata? GetRootResource(IReadOnlyDictionary<DeclaredResourceMetadata, ScopeData> scopeInfo, DeclaredResourceMetadata resource)
         {
             if (!scopeInfo.TryGetValue(resource, out var scopeData))
             {
@@ -404,7 +351,7 @@ namespace Bicep.Core.Emit
             return resource;
         }
 
-        private static void ValidateResourceScopeRestrictions(SemanticModel semanticModel, IReadOnlyDictionary<ResourceMetadata, ScopeData> scopeInfo, ResourceMetadata resource, Action<DiagnosticBuilder.DiagnosticBuilderDelegate> writeScopeDiagnostic)
+        private static void ValidateResourceScopeRestrictions(SemanticModel semanticModel, IReadOnlyDictionary<DeclaredResourceMetadata, ScopeData> scopeInfo, DeclaredResourceMetadata resource, Action<DiagnosticBuilder.DiagnosticBuilderDelegate> writeScopeDiagnostic)
         {
             if (resource.IsExistingResource)
             {
@@ -429,6 +376,11 @@ namespace Bicep.Core.Emit
             {
                 writeScopeDiagnostic(x => x.InvalidCrossResourceScope());
             }
+
+            if (IsReadonlyAtScope(resource, scopeData))
+            {
+                writeScopeDiagnostic(x => x.ResourceTypeIsReadonlyAtScope(resource.TypeReference, resource.Type.ValidParentScopes ^ resource.Type.ReadOnlyScopes));
+            }
         }
 
         private static bool IsDeployableResourceScope(SemanticModel semanticModel, ScopeData scopeData)
@@ -449,13 +401,16 @@ namespace Bicep.Core.Emit
             return matchesTargetScope;
         }
 
-        public static ImmutableDictionary<ResourceMetadata, ScopeData> GetResourceScopeInfo(SemanticModel semanticModel, IDiagnosticWriter diagnosticWriter)
+        private static bool IsReadonlyAtScope(DeclaredResourceMetadata resource, ScopeData scopeData)
+            => (resource.Type.ReadOnlyScopes & scopeData.RequestedScope) == scopeData.RequestedScope;
+
+        public static ImmutableDictionary<DeclaredResourceMetadata, ScopeData> GetResourceScopeInfo(SemanticModel semanticModel, IDiagnosticWriter diagnosticWriter)
         {
             void logInvalidScopeDiagnostic(IPositionable positionable, ResourceScope suppliedScope, ResourceScope supportedScopes)
                 => diagnosticWriter.Write(positionable, x => x.UnsupportedResourceScope(suppliedScope, supportedScopes));
 
-            var scopeInfo = new Dictionary<ResourceMetadata, ScopeData>();
-            var ancestorsLookup = semanticModel.AllResources
+            var scopeInfo = new Dictionary<DeclaredResourceMetadata, ScopeData>();
+            var ancestorsLookup = semanticModel.DeclaredResources
                 .ToDictionary(
                     x => x,
                     x => semanticModel.ResourceAncestors.GetAncestors(x));
@@ -502,12 +457,28 @@ namespace Bicep.Core.Emit
                     continue;
                 }
 
-                var validatedScopeData = ScopeHelper.ValidateScope(semanticModel, logInvalidScopeDiagnostic, resource.Type.ValidParentScopes, resource.Symbol.DeclaringResource.Value, resource.TryGetScopeSyntax());
+                // way to validate scope-escaping.
+                if (resource.TryGetScopeSyntax() is SyntaxBase scope &&
+                    semanticModel.ResourceMetadata.TryLookup(scope) is ParameterResourceMetadata scopeMetadata)
+                {
+                    diagnosticWriter.Write(DiagnosticBuilder.ForPosition(scope).InvalidResourceScopeCannotBeResourceTypeParameter(scopeMetadata.Symbol.Name));
+                    scopeInfo[resource] = defaultScopeData;
+                    continue;
+                }
+                // This check has to live here because if here because this case is not handled when building the resource ancestor graph.
+                else if (resource.Symbol.TryGetBodyPropertyValue(LanguageConstants.ResourceParentPropertyName) is {} referenceParentSyntax &&
+                    semanticModel.ResourceMetadata.TryLookup(referenceParentSyntax) is ParameterResourceMetadata parentMetadata)
+                {
+                    diagnosticWriter.Write(DiagnosticBuilder.ForPosition(referenceParentSyntax).InvalidResourceScopeCannotBeResourceTypeParameter(parentMetadata.Symbol.Name));
+                    scopeInfo[resource] = defaultScopeData;
+                    continue;
+                }
 
+                var validatedScopeData = ScopeHelper.ValidateScope(semanticModel, logInvalidScopeDiagnostic, resource.Type.ValidParentScopes, resource.Symbol.DeclaringResource.Value, resource.TryGetScopeSyntax());
                 scopeInfo[resource] = validatedScopeData ?? defaultScopeData;
             }
 
-            foreach (var resourceToValidate in semanticModel.AllResources)
+            foreach (var resourceToValidate in semanticModel.DeclaredResources)
             {
                 ValidateResourceScopeRestrictions(
                     semanticModel,
