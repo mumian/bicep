@@ -142,7 +142,7 @@ internal static class OperationReturnTypeEvaluator
 
     private class NotEqualsEvaluator : BinaryEvaluator
     {
-        internal NotEqualsEvaluator() : base(BinaryOperator.NotEquals, LanguageConstants.Any, LanguageConstants.Any, Operators.BinaryOperatorToText[BinaryOperator.NotEquals], LanguageConstants.Bool) {}
+        internal NotEqualsEvaluator() : base(BinaryOperator.NotEquals, LanguageConstants.Any, LanguageConstants.Any, "", LanguageConstants.Bool) {}
 
         internal override TypeSymbol Evaluate(SyntaxBase expressionSyntax, out IEnumerable<IDiagnostic> evaluationDiagnostics, params TypeSymbol[] operandTypes)
         {
@@ -151,7 +151,7 @@ internal static class OperationReturnTypeEvaluator
 
             if (returnType is BooleanLiteralType booleanLiteral)
             {
-                return new BooleanLiteralType(!booleanLiteral.Value);
+                return TypeFactory.CreateBooleanLiteralType(!booleanLiteral.Value);
             }
 
             return LanguageConstants.Bool;
@@ -162,7 +162,7 @@ internal static class OperationReturnTypeEvaluator
     {
         private readonly bool negated;
 
-        internal InsensitiveEqualityEvaluator(BinaryOperator op, bool negated = false) : base(op, LanguageConstants.String, LanguageConstants.String, Operators.BinaryOperatorToText[op], LanguageConstants.Bool)
+        internal InsensitiveEqualityEvaluator(BinaryOperator op, bool negated = false) : base(op, LanguageConstants.String, LanguageConstants.String, "", LanguageConstants.Bool)
         {
             this.negated = negated;
         }
@@ -183,7 +183,7 @@ internal static class OperationReturnTypeEvaluator
 
             if (result is BooleanLiteralType booleanLiteral)
             {
-                return negated ? new BooleanLiteralType(!booleanLiteral.Value) : booleanLiteral;
+                return negated ? TypeFactory.CreateBooleanLiteralType(!booleanLiteral.Value) : booleanLiteral;
             }
 
             return LanguageConstants.Bool;

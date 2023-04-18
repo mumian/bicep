@@ -515,6 +515,16 @@
                     }
                   ]
                 },
+                "simplify-json-null": {
+                  "allOf": [
+                    {
+                      "description": "Simplify json('null') to null. See https://aka.ms/bicep/linter/simplify-json-null"
+                    },
+                    {
+                      "$ref": "#/definitions/rule-def-level-warning"
+                    }
+                  ]
+                },
                 "use-parent-property": {
                   "allOf": [
                     {
@@ -528,7 +538,16 @@
                 "use-recent-api-versions": {
                   "allOf": [
                     {
-                      "description": "Use recent API versions. See https://aka.ms/bicep/linter/use-recent-api-versions"
+                      "description": "Use recent API versions. See https://aka.ms/bicep/linter/use-recent-api-versions",
+                      "type": "object",
+                      "properties": {
+                        "maxAllowedAgeInDays": {
+                          "description": "Maximum age in days before an API version is considered old (default is 730 days = 2 years)",
+                          "type": "integer",
+                          "default": 730,
+                          "minimum": 0
+                        }
+                      }
                     },
                     {
                       "$ref": "#/definitions/rule-def-level-off"
@@ -539,6 +558,16 @@
                   "allOf": [
                     {
                       "description": "Properties representing a resource ID must be generated appropriately. See https://aka.ms/bicep/linter/use-resource-id-functions"
+                    },
+                    {
+                      "$ref": "#/definitions/rule-def-level-warning"
+                    }
+                  ]
+                },
+                "use-resource-symbol-reference": {
+                  "allOf": [
+                    {
+                      "description": "Use a direct resource symbol reference instead of 'reference' or 'list*' functions. See https://aka.ms/bicep/linter/use-resource-symbol-reference"
                     },
                     {
                       "$ref": "#/definitions/rule-def-level-warning"

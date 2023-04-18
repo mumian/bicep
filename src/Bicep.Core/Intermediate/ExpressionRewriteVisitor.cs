@@ -11,6 +11,16 @@ namespace Bicep.Core.Intermediate;
 
 public abstract class ExpressionRewriteVisitor : IExpressionVisitor
 {
+    void IExpressionVisitor.VisitAccessChainExpression(AccessChainExpression expression) => ReplaceCurrent(expression, ReplaceAccessChainExpression);
+    public virtual Expression ReplaceAccessChainExpression(AccessChainExpression expression)
+    {
+        var hasChanges =
+            TryRewriteStrict(expression.FirstLink, out var firstLink) |
+            TryRewriteStrict(expression.AdditionalProperties, out var additionalProperties);
+
+        return hasChanges ? expression with { FirstLink = firstLink, AdditionalProperties = additionalProperties } : expression;
+    }
+
     void IExpressionVisitor.VisitArrayAccessExpression(ArrayAccessExpression expression) => ReplaceCurrent(expression, ReplaceArrayAccessExpression);
     public virtual Expression ReplaceArrayAccessExpression(ArrayAccessExpression expression)
     {
@@ -163,6 +173,12 @@ public abstract class ExpressionRewriteVisitor : IExpressionVisitor
 
     void IExpressionVisitor.VisitParametersReferenceExpression(ParametersReferenceExpression expression) => ReplaceCurrent(expression, ReplaceParametersReferenceExpression);
     public virtual Expression ReplaceParametersReferenceExpression(ParametersReferenceExpression expression)
+    {
+        return expression;
+    }
+
+    void IExpressionVisitor.VisitParametersAssignmentReferenceExpression(ParametersAssignmentReferenceExpression expression) => ReplaceCurrent(expression, ReplaceParametersAssignmentReferenceExpression);
+    public virtual Expression ReplaceParametersAssignmentReferenceExpression(ParametersAssignmentReferenceExpression expression)
     {
         return expression;
     }

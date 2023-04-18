@@ -8,6 +8,12 @@ namespace Bicep.Core.Intermediate;
 
 public abstract class ExpressionVisitor : IExpressionVisitor
 {
+    public void VisitAccessChainExpression(AccessChainExpression expression)
+    {
+        Visit(expression.FirstLink);
+        Visit(expression.AdditionalProperties);
+    }
+
     public void VisitArrayAccessExpression(ArrayAccessExpression expression)
     {
         Visit(expression.Access);
@@ -99,6 +105,10 @@ public abstract class ExpressionVisitor : IExpressionVisitor
     }
 
     public void VisitParametersReferenceExpression(ParametersReferenceExpression expression)
+    {
+    }
+
+    public void VisitParametersAssignmentReferenceExpression(ParametersAssignmentReferenceExpression expression)
     {
     }
 

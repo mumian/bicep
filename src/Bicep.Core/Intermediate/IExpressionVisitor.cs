@@ -47,6 +47,8 @@ public interface IExpressionVisitor
 
     void VisitParametersReferenceExpression(ParametersReferenceExpression expression);
 
+    void VisitParametersAssignmentReferenceExpression(ParametersAssignmentReferenceExpression expression);
+
     void VisitLambdaVariableReferenceExpression(LambdaVariableReferenceExpression expression);
 
     void VisitForLoopExpression(ForLoopExpression expression);
@@ -74,4 +76,6 @@ public interface IExpressionVisitor
     void VisitResourceDependencyExpression(ResourceDependencyExpression expression);
     
     void VisitProgramExpression(ProgramExpression expression);
+
+    void VisitAccessChainExpression(AccessChainExpression expression);
 }

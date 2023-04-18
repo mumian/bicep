@@ -145,9 +145,11 @@ Usage:
 
     Options:
       --documentationUri  Module documentation uri
+      --force             Overwrite existing published module or file
 
     Examples:
       bicep publish file.bicep --target br:example.azurecr.io/hello/world:v1
+      bicep publish file.bicep --target br:example.azurecr.io/hello/world:v1 --force
       bicep publish file.json --target br:example.azurecr.io/hello/world:v1
       bicep publish file.json --target br:example.azurecr.io/hello/world:v1 --documentationUri https://github.com/hello-world/README.md
 
@@ -163,6 +165,26 @@ Usage:
       --help                 -h   Shows this usage information
       --license                   Prints license information
       --third-party-notices       Prints third-party notices
+      
+  
+  {exeName} build-params <file> 
+    Builds .bicepparam file.
+
+    Arguments:
+      <file>        The input Bicepparam file 
+
+    Options:
+      --bicep-file <file> Verifies if the specified bicep file path matches the one provided in the params file using declaration
+      --outfile <file>  Saves the param output json as the specified file path.
+      --stdout          Prints the param and bicep json output to stdout.
+      --no-restore      Builds the bicep file (referenced in using declaration) without restoring external modules.
+
+    Examples:
+      bicep build-params params.bicepparam
+      bicep build-params params.bicepparam --stdout
+      bicep build-params params.bicepparam --outfile otherParams.json
+      bicep build-params params.bicepparam --no-restore
+
 
 "; // this newline is intentional
 

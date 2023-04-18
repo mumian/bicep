@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -345,6 +344,28 @@ resource test|Output string = 'str'
         }
 
         [TestMethod]
+        public async Task Hovers_include_type_modifications()
+        {
+            var (file, cursors) = ParserHelper.GetFileWithCursors(@"
+@secure()
+@minLength(1)
+@maxLength(128)
+param constrainedSe|cureString string
+",
+                '|');
+
+            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri($"file:///{TestContext.TestName}-path/to/main.bicep"), file);
+
+            var helper = await ServerWithBuiltInTypes.GetAsync();
+            await helper.OpenFileOnceAsync(TestContext, file, bicepFile.FileUri);
+
+            var hovers = await RequestHovers(helper.Client, bicepFile, cursors);
+
+            hovers.Should().SatisfyRespectively(
+                h => h!.Contents.MarkupContent!.Value.Should().Be("```bicep\n@minLength(1)\n@maxLength(128)\n@secure()\nparam constrainedSecureString: string\n```\n"));
+        }
+
+        [TestMethod]
         public async Task Hovers_are_displayed_on_discription_decorator_objects_across_bicep_modules()
         {
             var modFile = @"
@@ -553,7 +574,161 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
         }
 
         [DataTestMethod]
-        [DataRow(@"{
+        [DataRow(
+            "http://test.com",
+            "br:test.azurecr.io/bicep/modules/storage:sha:12345",
+            "test.azurecr.io",
+            "bicep/modules/storage",
+            "sha:12345",
+            null,
+             "```bicep\nmodule test 'br:test.azurecr.io/bicep/modules/storage:sha:12345'\n```\n[View Type Documentation](http://test.com)\n")]
+        [DataRow(
+            null,
+            "br:test.azurecr.io/bicep/modules/storage:sha:12345",
+            "test.azurecr.io",
+            "bicep/modules/storage",
+            "sha:12345",
+            null,
+            "```bicep\nmodule test 'br:test.azurecr.io/bicep/modules/storage:sha:12345'\n```\n")]
+        [DataRow(
+            "http://test.com",
+            "br:mcr.microsoft.com/bicep/modules/storage:1.0.1",
+            "mcr.microsoft.com",
+            "bicep/modules/storage",
+            null,
+            "1.0.1",
+             "```bicep\nmodule test 'br:mcr.microsoft.com/bicep/modules/storage:1.0.1'\n```\n[View Type Documentation](http://test.com)\n")]
+        [DataRow(
+            null,
+            "br:mcr.microsoft.com/bicep/app/dapr-containerapps-environment:1.0.1",
+            "mcr.microsoft.com",
+            "bicep/app/dapr-containerapps-environment",
+            null,
+            "1.0.1",
+             "```bicep\nmodule test 'br:mcr.microsoft.com/bicep/app/dapr-containerapps-environment:1.0.1'\n```\n[View Type Documentation](https://github.com/Azure/bicep-registry-modules/tree/app/dapr-containerapps-environment/1.0.1/modules/app/dapr-containerapps-environment/README.md)\n")]
+        [DataRow(
+            null,
+            "br:mcr.microsoft.com/bicep/app/dapr-containerapps-environment:1.0.2",
+            "mcr.microsoft.com",
+            "bicep/app/dapr-containerapps-environment",
+            null,
+            "1.0.2",
+             "```bicep\nmodule test 'br:mcr.microsoft.com/bicep/app/dapr-containerapps-environment:1.0.2'\n```\n[View Type Documentation](https://github.com/Azure/bicep-registry-modules/tree/app/dapr-containerapps-environment/1.0.2/modules/app/dapr-containerapps-environment/README.md)\n")]
+        public async Task Verify_OverContainerRegistryModuleName(string? documentationUri, string repositoryAndTag, string registry, string repository, string? digest, string? tag, string expectedHoverContent)
+        {
+            string manifestFileContents = GetManifestFileContents(documentationUri);
+            var fileWithCursors = $@"module |test '{repositoryAndTag}' = {{
+              name: 'abc'
+            }}";
+            var (bicepFileContents, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
+            string testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
+            var bicepPath = FileHelper.SaveResultFile(TestContext, "input.bicep", bicepFileContents, testOutputPath);
+            var documentUri = DocumentUri.FromFileSystemPath(bicepPath);
+            var parentModuleUri = documentUri.ToUri();
+
+            var client = await GetLanguageClientAsync(
+                documentUri,
+                parentModuleUri,
+                testOutputPath,
+                bicepFileContents,
+                manifestFileContents,
+                registry,
+                repository,
+                digest,
+                tag);
+            var bicepFile = SourceFileFactory.CreateBicepFile(parentModuleUri, bicepFileContents);
+            var hovers = await RequestHovers(client, bicepFile, cursors);
+
+            hovers.Should().SatisfyRespectively(h => h!.Contents.MarkupContent!.Value.Should().Be(expectedHoverContent));
+        }
+
+        [TestMethod]
+        public async Task ParamHovers_are_displayed_on_param_symbols_params_file()
+        {
+            var bicepText = @"
+@allowed(
+  [ 'value1'
+    'value2'
+  ]
+)
+@description('this is a string value')
+param foo string                       
+
+@allowed(
+    [
+        0
+        1
+    ]
+)
+@description('this is an int value')
+param bar int
+
+@description('this is a bool value')
+param foobar bool
+";
+
+            var bicepparamTextWithCursor = @"
+using 'main.bicep'
+
+param f|oo = 'value1'
+
+param ba|r = 1
+
+param foo|bar = true
+";
+
+            var (bicepparamText, cursors) = ParserHelper.GetFileWithCursors(bicepparamTextWithCursor,'|');
+
+        
+            var paramsFile = SourceFileFactory.CreateBicepParamFile(new Uri("file:///path/to/params.bicepparam"), bicepparamText);
+            var bicepFile = SourceFileFactory.CreateBicepFile(new Uri("file:///path/to/main.bicep"), bicepText);
+
+            var files = new Dictionary<Uri, string>
+            {
+                [paramsFile.FileUri] = bicepparamText,
+                [bicepFile.FileUri] = bicepText
+            };
+
+            using var helper = await LanguageServerHelper.StartServerWithText(this.TestContext, files, paramsFile.FileUri, services => services.WithFeatureOverrides(new(TestContext, ParamsFilesEnabled: true)));
+            var client = helper.Client;
+
+            var hovers = await RequestHovers(client, paramsFile, cursors);
+
+            hovers.Should().SatisfyRespectively(
+                h => h!.Contents.MarkupContent!.Value.Should().EndWith("```bicep\nparam foo: 'value1' | 'value2'\n```\nthis is a string value\n"),
+                h => h!.Contents.MarkupContent!.Value.Should().EndWith("```bicep\nparam bar: 0 | 1\n```\nthis is an int value\n"),
+                h => h!.Contents.MarkupContent!.Value.Should().EndWith("```bicep\nparam foobar: bool\n```\nthis is a bool value\n")
+            );
+        }
+
+
+        private string GetManifestFileContents(string? documentationUri)
+        {
+            if (documentationUri is null)
+            {
+                return @"{
+  ""schemaVersion"": 2,
+  ""artifactType"": ""application/vnd.ms.bicep.module.artifact"",
+  ""config"": {
+    ""mediaType"": ""application/vnd.ms.bicep.module.config.v1+json"",
+    ""digest"": ""sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"",
+    ""size"": 0,
+    ""annotations"": {}
+  },
+  ""layers"": [
+    {
+      ""mediaType"": ""application/vnd.ms.bicep.module.layer.v1+json"",
+      ""digest"": ""sha256:9846dcfde47a4b2943be478754d1169ece3adc6447c9596d9ba48e2579c24173"",
+      ""size"": 735131,
+      ""annotations"": {}
+    }
+  ],
+  ""annotations"": {}
+  }";
+            }
+            else
+            {
+                return @"{
   ""schemaVersion"": 2,
   ""artifactType"": ""application/vnd.ms.bicep.module.artifact"",
   ""config"": {
@@ -571,54 +746,10 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
     }
   ],
   ""annotations"": {
-    ""org.opencontainers.image.documentation"": ""http://test.com""
+    ""org.opencontainers.image.documentation"": """ + documentationUri + @"""
   }
-}", "```bicep\nmodule test 'test.azurecr.io/bicep/modules/storage:sha:12345'\n```\n[View Type Documentation](http://test.com)\n")]
-        [DataRow(@"{
-  ""schemaVersion"": 2,
-  ""artifactType"": ""application/vnd.ms.bicep.module.artifact"",
-  ""config"": {
-    ""mediaType"": ""application/vnd.ms.bicep.module.config.v1+json"",
-    ""digest"": ""sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"",
-    ""size"": 0,
-    ""annotations"": {}
-  },
-  ""layers"": [
-    {
-      ""mediaType"": ""application/vnd.ms.bicep.module.layer.v1+json"",
-      ""digest"": ""sha256:9846dcfde47a4b2943be478754d1169ece3adc6447c9596d9ba48e2579c24173"",
-      ""size"": 735131,
-      ""annotations"": {}
-    }
-  ]
-}", "```bicep\nmodule test 'test.azurecr.io/bicep/modules/storage:sha:12345'\n```\n")]
-        public async Task Verify_Hover_OverAcrModuleName(string manifestFileContents, string expectedHoverContent)
-        {
-            var registry = "test.azurecr.io";
-            var repository = "bicep/modules/storage";
-            var digest = "sha:12345";
-            var fileWithCursors = $@"module |test '{registry}/{repository}:{digest}' = {{
-              name: 'abc'
-            }}";
-            var (bicepFileContents, cursors) = ParserHelper.GetFileWithCursors(fileWithCursors, '|');
-            string testOutputPath = FileHelper.GetUniqueTestOutputPath(TestContext);
-            var bicepPath = FileHelper.SaveResultFile(TestContext, "input.bicep", bicepFileContents, testOutputPath);
-            var documentUri = DocumentUri.FromFileSystemPath(bicepPath);
-            var parentModuleUri = documentUri.ToUri();
-
-            var client = await GetLanguageClientAsync(
-                documentUri,
-                parentModuleUri,
-                testOutputPath,
-                bicepFileContents,
-                manifestFileContents,
-                registry,
-                repository,
-                digest);
-            var bicepFile = SourceFileFactory.CreateBicepFile(parentModuleUri, bicepFileContents);
-            var hovers = await RequestHovers(client, bicepFile, cursors);
-
-            hovers.Should().SatisfyRespectively(h => h!.Contents.MarkupContent!.Value.Should().Be(expectedHoverContent));
+}";
+            }
         }
 
         private async Task<ILanguageClient> GetLanguageClientAsync(
@@ -629,7 +760,8 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
             string manifestFileContents,
             string registry,
             string repository,
-            string digest)
+            string? digest,
+            string? tag)
         {
             var featureProviderFactory = GetFeatureProviderFactory(parentModuleUri, testOutputPath);
 
@@ -646,7 +778,8 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
                 testOutputPath,
                 registry,
                 repository,
-                digest);
+                digest,
+                tag);
 
             SharedLanguageHelperManager sharedLanguageHelperManager = new();
             sharedLanguageHelperManager.Initialize(async () => await MultiFileLanguageServerHelper.StartLanguageServer(TestContext, services => services.WithFeatureProviderFactory(featureProviderFactory).WithModuleDispatcher(moduleDispatcher).WithCompilationManager(compilationManager)));
@@ -675,14 +808,6 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
             return featureProviderFactory.Object;
         }
 
-        private OciArtifactModuleReference GetModuleReferenceAndSaveManifestFile(string registory, string repository, string digest, string manifestFileContents, string testOutputPath, Uri parentModuleUri)
-        {
-            var manifestFilePath = Path.Combine(testOutputPath, "br", registory, repository.Replace("/", "$"), digest.Replace(":", "#"));
-            FileHelper.SaveResultFile(TestContext, "manifest", manifestFileContents, manifestFilePath);
-
-            return new OciArtifactModuleReference(registory, repository, null, digest, parentModuleUri);
-        }
-
         private IModuleDispatcher GetModuleDispatcher(
             ProgramSyntax programSyntax,
             Uri parentModuleUri,
@@ -691,18 +816,21 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
             string testOutputPath,
             string registry,
             string repository,
-            string digest)
+            string? digest,
+            string? tag)
         {
             var file = SourceFileFactory.CreateBicepFile(parentModuleUri, bicepFileContents);
             var moduleDeclarationSyntax = programSyntax.Declarations.OfType<ModuleDeclarationSyntax>().Single();
 
-            ModuleReference? ociArtifactModuleReference = GetModuleReferenceAndSaveManifestFile(
+            ModuleReference? ociArtifactModuleReference = OciArtifactModuleReferenceHelper.GetModuleReferenceAndSaveManifestFile(
+                TestContext,
                 registry,
                 repository,
-                digest,
                 manifestFileContents,
                 testOutputPath,
-                parentModuleUri);
+                parentModuleUri,
+                digest,
+                tag);
 
             DiagnosticBuilder.ErrorBuilderDelegate? failureBuilder = null;
             var moduleDispatcher = StrictMock.Of<IModuleDispatcher>();
@@ -807,13 +935,23 @@ resource testRes 'Test.Rp/discriminatorTests@2020-01-01' = {
 
         private static async Task<IEnumerable<Hover?>> RequestHovers(ILanguageClient client, BicepFile bicepFile, IEnumerable<int> cursors)
         {
+            return await RequestHovers(client, bicepFile.FileUri, bicepFile.LineStarts, cursors);
+        }
+
+        private static async Task<IEnumerable<Hover?>> RequestHovers(ILanguageClient client, BicepParamFile paramFile, IEnumerable<int> cursors)
+        {
+            return await RequestHovers(client, paramFile.FileUri, paramFile.LineStarts, cursors);
+        }
+
+        private static async Task<IEnumerable<Hover?>> RequestHovers(ILanguageClient client, Uri fileUri, IReadOnlyList<int> lineStarts, IEnumerable<int> cursors)
+        {
             var hovers = new List<Hover?>();
             foreach (var cursor in cursors)
             {
                 var hover = await client.RequestHover(new HoverParams
                 {
-                    TextDocument = new TextDocumentIdentifier(bicepFile.FileUri),
-                    Position = TextCoordinateConverter.GetPosition(bicepFile.LineStarts, cursor),
+                    TextDocument = new TextDocumentIdentifier(fileUri),
+                    Position = TextCoordinateConverter.GetPosition(lineStarts, cursor),
                 });
 
                 hovers.Add(hover);

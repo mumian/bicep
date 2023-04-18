@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Azure;
 using Bicep.Core.Configuration;
@@ -75,6 +76,41 @@ namespace Bicep.Core.Registry
                 !this.FileResolver.FileExists(this.GetModuleFileUri(reference, ModuleFileType.Metadata));
         }
 
+        public override async Task<bool> CheckModuleExists(OciArtifactModuleReference reference)
+        {
+            try
+            {
+                // Get module
+                await this.client.PullArtifactAsync(configuration, reference);
+            }
+            catch (RequestFailedException exception) when (exception.Status == 404)
+            {
+                // Found module but tag doesn't exist
+                return false;
+            }
+            catch (ExternalModuleException exception) when
+                (exception.InnerException is RequestFailedException &&
+                ((RequestFailedException)exception.InnerException).Status == 404)
+            {
+                // Found no module at all
+                return false;
+            }
+            catch (InvalidModuleException exception) when (exception.Kind == InvalidModuleExceptionKind.WrongArtifactType || exception.Kind == InvalidModuleExceptionKind.WrongModuleLayerMediaType)
+            {
+                throw new ExternalModuleException("An artifact with the tag already exists in the registry, but the artifact is not a Bicep file or module!", exception);
+            }
+            catch (RequestFailedException exception)
+            {
+                throw new ExternalModuleException(exception.Message, exception);
+            }
+            catch (Exception exception)
+            {
+                throw new ExternalModuleException(exception.Message, exception);
+            }
+
+            return true;
+        }
+
         public override bool TryGetLocalModuleEntryPointUri(OciArtifactModuleReference reference, [NotNullWhen(true)] out Uri? localUri, [NotNullWhen(false)] out DiagnosticBuilder.ErrorBuilderDelegate? failureBuilder)
         {
             failureBuilder = null;
@@ -106,6 +142,12 @@ namespace Bicep.Core.Registry
             if (!ociAnnotations.Any() || (ociAnnotations.TryGetValue(LanguageConstants.OciOpenContainerImageDocumentationAnnotation, out string? documentationUri) &&
                 string.IsNullOrWhiteSpace(documentationUri)))
             {
+                if (ociArtifactModuleReference.Registry == LanguageConstants.McrRegistry && ociArtifactModuleReference.Repository.StartsWith(LanguageConstants.McrRepositoryPrefix, StringComparison.Ordinal))
+                {
+                    var repository = ociArtifactModuleReference.Repository.Substring(LanguageConstants.McrRepositoryPrefix.Length);
+                    return $"https://github.com/Azure/bicep-registry-modules/tree/{repository}/{ociArtifactModuleReference.Tag}/modules/{repository}/README.md";
+                }
+
                 return null;
             }
 
